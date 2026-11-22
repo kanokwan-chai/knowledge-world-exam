@@ -5,3 +5,6 @@ dist
 .vercel
 .netlify
 *.log
+
+.vercel
+.env*
