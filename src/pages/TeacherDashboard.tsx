@@ -54,6 +54,10 @@ import {
 } from '../lib/supabase';
 import { RealtimeExamAndBattleArena } from '../components/battle/RealtimeExamAndBattleArena';
 import { SmartPasteQuestionImporter } from '../components/quiz/SmartPasteQuestionImporter';
+import {
+  InlineQuestionEditorCard,
+  InlineQuestionSavePayload,
+} from '../components/quiz/InlineQuestionEditorCard';
 import { ParsedDraftQuestion } from '../lib/smartQuizParser';
 import {
   BattleLogEntry,
@@ -91,6 +95,7 @@ import {
   fetchTeacherStudentDirectory,
   removeStudentFromClassroom,
   saveQuestionWithChoices,
+  setQuestionCorrectChoice,
   swapQuestionSortOrder,
   TeacherStudentActivitySummary,
   updateQuestionImageOnly,
@@ -211,6 +216,8 @@ export const TeacherDashboard: React.FC = () => {
 
   // Question Editor Form
   const [editingQuestionId, setEditingQuestionId] = useState<string | undefined>(undefined);
+  const [inlineEditingQuestionId, setInlineEditingQuestionId] = useState<string | null>(null);
+  const [quickUpdatingChoiceId, setQuickUpdatingChoiceId] = useState<string | null>(null);
   const [qType, setQType] = useState<QuestionType>('multiple_choice');
   const [qPrompt, setQPrompt] = useState('');
   const [qImageUrl, setQImageUrl] = useState('');
@@ -442,6 +449,80 @@ export const TeacherDashboard: React.FC = () => {
     } catch (err) {
       soundEngine.playWrongSound();
       setError(err instanceof Error ? err.message : 'บันทึกคำถามไม่สำเร็จ');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleQuickSetCorrectChoice = async (
+    question: Question,
+    choiceId: string,
+    choiceLabel: string,
+    questionIndex: number
+  ) => {
+    if (!user || !selectedQuiz) return;
+    if (question.question_type === 'text_quiz') return;
+    const targetChoice = (question.answer_choices ?? []).find((c) => c.id === choiceId);
+    if (!targetChoice || targetChoice.is_correct) return;
+
+    const prevQuizzes = quizzes;
+    const prevSelected = selectedQuiz;
+
+    // Optimistic UI update so switching answer keys feels instantaneous
+    const patchQuiz = (qz: Quiz): Quiz =>
+      qz.id !== selectedQuiz.id
+        ? qz
+        : {
+            ...qz,
+            questions: (qz.questions ?? []).map((item) =>
+              item.id !== question.id
+                ? item
+                : {
+                    ...item,
+                    answer_choices: (item.answer_choices ?? []).map((ch) => ({
+                      ...ch,
+                      is_correct: ch.id === choiceId,
+                    })),
+                  }
+            ),
+          };
+
+    setQuizzes((prev) => prev.map(patchQuiz));
+    setSelectedQuiz((prev) => (prev ? patchQuiz(prev) : null));
+    setQuickUpdatingChoiceId(choiceId);
+    setError(null);
+
+    try {
+      await setQuestionCorrectChoice(question.id, choiceId);
+      soundEngine.playCoinSound();
+      setSaveSuccess(`✅ เปลี่ยนเฉลยข้อที่ ${questionIndex + 1} เป็นตัวเลือก ${choiceLabel} เรียบร้อยแล้ว!`);
+    } catch (err) {
+      // Roll back optimistic state on error
+      setQuizzes(prevQuizzes);
+      setSelectedQuiz(prevSelected);
+      soundEngine.playWrongSound();
+      setError(err instanceof Error ? err.message : 'เปลี่ยนเฉลยไม่สำเร็จ');
+    } finally {
+      setQuickUpdatingChoiceId(null);
+    }
+  };
+
+  const handleSaveInlineQuestion = async (payload: InlineQuestionSavePayload) => {
+    if (!user || !selectedQuiz) return;
+    setActionLoading(true);
+    setError(null);
+    setSaveSuccess(null);
+    try {
+      await saveQuestionWithChoices(selectedQuiz.id, payload);
+      const refreshed = await fetchTeacherQuizzes(user.id);
+      setQuizzes(refreshed);
+      setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
+      setInlineEditingQuestionId(null);
+      soundEngine.playPowerUpSound();
+      setSaveSuccess('✅ บันทึกการแก้ไขโจทย์และคำตอบเรียบร้อยแล้ว!');
+    } catch (err) {
+      soundEngine.playWrongSound();
+      setError(err instanceof Error ? err.message : 'บันทึกการแก้ไขคำถามไม่สำเร็จ');
     } finally {
       setActionLoading(false);
     }
@@ -1544,10 +1625,57 @@ export const TeacherDashboard: React.FC = () => {
                     <p className="text-sm text-slate-600">ยังไม่มีคำถามในชุดนี้ กรุณาวางโจทย์ด้านบนหรือเพิ่มจากฟอร์มด้านล่าง</p>
                   ) : (
                     <div className="space-y-3">
+                      <div className="p-3 rounded-xl bg-sky-50 border-2 border-sky-300 text-xs font-bold text-sky-950 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          💡 <strong>แก้ไขข้อสอบง่ายๆ:</strong> คลิกที่ตัวเลือก <strong>A / B / C / D</strong> ของข้อใดก็ได้เพื่อเปลี่ยน <strong>เฉลยที่ถูก</strong> ทันที หรือกดปุ่ม <strong>"แก้ไข"</strong> เพื่อแก้โจทย์และคำตอบตรงการ์ดข้อนั้นได้เลย
+                        </span>
+                      </div>
+
+                      {saveSuccess && (
+                        <div className="p-3 rounded-xl bg-emerald-100 border-2 border-emerald-600 text-emerald-950 text-xs font-bold flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                            <span>{saveSuccess}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSaveSuccess(null)}
+                            className="text-emerald-800 hover:text-emerald-950"
+                            aria-label="ปิดข้อความแจ้งเตือน"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+
+                      {error && (
+                        <div className="p-3 rounded-xl bg-red-100 border-2 border-red-600 text-red-900 text-xs font-bold flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                          <span>{error}</span>
+                        </div>
+                      )}
+
                       {(selectedQuiz.questions ?? []).map((q, idx) => {
+                        if (inlineEditingQuestionId === q.id) {
+                          return (
+                            <InlineQuestionEditorCard
+                              key={q.id}
+                              question={q}
+                              index={idx}
+                              saving={actionLoading}
+                              onSave={handleSaveInlineQuestion}
+                              onCancel={() => {
+                                soundEngine.playClickSound();
+                                setInlineEditingQuestionId(null);
+                              }}
+                            />
+                          );
+                        }
+
                         const sortedChoices = (q.answer_choices ?? [])
                           .slice()
                           .sort((a, b) => a.sort_order - b.sort_order);
+                        const canQuickSwitchChoice = q.question_type !== 'text_quiz' && Boolean(user);
 
                         return (
                           <div
@@ -1571,21 +1699,43 @@ export const TeacherDashboard: React.FC = () => {
                               {sortedChoices.length > 0 && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
                                   {sortedChoices.map((ch) => (
-                                    <div
+                                    <button
                                       key={ch.id}
-                                      className={`px-2.5 py-1.5 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                                      type="button"
+                                      disabled={!canQuickSwitchChoice || quickUpdatingChoiceId === ch.id}
+                                      onClick={() =>
+                                        handleQuickSetCorrectChoice(q, ch.id, ch.choice_label, idx)
+                                      }
+                                      title={
+                                        canQuickSwitchChoice
+                                          ? ch.is_correct
+                                            ? 'เฉลยที่ถูกต้องปัจจุบัน'
+                                            : `คลิกเพื่อเปลี่ยนเฉลยเป็น ${ch.choice_label}`
+                                          : undefined
+                                      }
+                                      className={`px-2.5 py-2 rounded-xl border-2 text-xs text-left flex items-center justify-between gap-2 transition ${
                                         ch.is_correct
-                                          ? 'bg-emerald-100 border-emerald-600 text-emerald-950 font-extrabold'
-                                          : 'bg-slate-50 border-slate-300 text-slate-700 font-semibold'
+                                          ? 'bg-emerald-100 border-emerald-600 text-emerald-950 font-extrabold shadow-sm'
+                                          : canQuickSwitchChoice
+                                            ? 'bg-slate-50 border-slate-300 text-slate-700 font-semibold hover:bg-emerald-50 hover:border-emerald-500 cursor-pointer'
+                                            : 'bg-slate-50 border-slate-300 text-slate-700 font-semibold'
                                       }`}
                                     >
                                       <span className="truncate">
-                                        {ch.choice_label}. {ch.choice_text}
+                                        <strong>{ch.choice_label}.</strong> {ch.choice_text}
                                       </span>
-                                      {ch.is_correct && (
-                                        <span className="shrink-0 text-emerald-700 font-extrabold">✓</span>
+                                      {ch.is_correct ? (
+                                        <span className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-700 text-white text-[10px] font-extrabold">
+                                          ✓ เฉลยถูก
+                                        </span>
+                                      ) : (
+                                        canQuickSwitchChoice && (
+                                          <span className="shrink-0 text-[10px] font-bold text-slate-400">
+                                            คลิกตั้งเป็นเฉลย
+                                          </span>
+                                        )
                                       )}
-                                    </div>
+                                    </button>
                                   ))}
                                 </div>
                               )}
@@ -1657,34 +1807,14 @@ export const TeacherDashboard: React.FC = () => {
                                 type="button"
                                 onClick={() => {
                                   soundEngine.playClickSound();
-                                  setEditingQuestionId(q.id);
-                                  setQType(q.question_type);
-                                  setQPrompt(q.prompt);
-                                  setQImageUrl(q.image_url || '');
-                                  setQExplanation(q.explanation || '');
-                                  setQTimeLimit(q.time_limit_seconds);
-                                  setQBasePoints(q.base_points);
-                                  setQSpeedBonus(q.speed_bonus_max);
-                                  if (sortedChoices.length > 0) {
-                                    setQChoices(
-                                      sortedChoices.map((ch, cIdx) => ({
-                                        choice_label: ch.choice_label,
-                                        choice_text: ch.choice_text,
-                                        is_correct: Boolean(ch.is_correct),
-                                        sort_order: cIdx,
-                                      }))
-                                    );
-                                  }
-                                  document.getElementById('single-question-editor')?.scrollIntoView({
-                                    behavior: 'smooth',
-                                    block: 'start',
-                                  });
+                                  setError(null);
+                                  setInlineEditingQuestionId(q.id);
                                 }}
-                                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border-2 border-slate-900 bg-amber-100 hover:bg-kw-yellow text-xs font-extrabold text-slate-900"
-                                title="แก้ไขคำถาม"
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border-2 border-slate-900 bg-amber-100 hover:bg-kw-yellow text-xs font-extrabold text-slate-900"
+                                title="แก้ไขโจทย์และคำตอบตรงนี้เลย"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
-                                <span>แก้ไข</span>
+                                <span>แก้ไขโจทย์/คำตอบ</span>
                               </button>
 
                               <button

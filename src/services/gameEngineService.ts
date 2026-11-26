@@ -490,6 +490,24 @@ export async function deleteQuestion(questionId: string): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
+export async function setQuestionCorrectChoice(
+  questionId: string,
+  correctChoiceId: string
+): Promise<void> {
+  const { error: resetErr } = await supabase
+    .from('answer_choices')
+    .update({ is_correct: false })
+    .eq('question_id', questionId);
+  if (resetErr) throw new Error(resetErr.message);
+
+  const { error: setErr } = await supabase
+    .from('answer_choices')
+    .update({ is_correct: true })
+    .eq('id', correctChoiceId)
+    .eq('question_id', questionId);
+  if (setErr) throw new Error(setErr.message);
+}
+
 async function compressImageFileToDataUrl(file: File): Promise<string> {
   const readRawDataUrl = () =>
     new Promise<string>((resolve, reject) => {
