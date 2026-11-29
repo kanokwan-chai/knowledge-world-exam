@@ -6,6 +6,7 @@ import { DEFAULT_AVATAR_CONFIG } from '../context/AuthContext';
 import {
   buildShuffledQuestionOrder,
   formatStudentExamIdentity,
+  formatStudentThreeDigitIdentity,
   generateRandomExamPin,
   sanitizeText,
   validateCustomExamPin,
@@ -202,6 +203,11 @@ describe('Knowledge World — Database Architecture & Security Verification', ()
     expect(formatStudentExamIdentity('สมชาย', '12').valid).toBe(false);
     expect(formatStudentExamIdentity('ก', '123').valid).toBe(false);
     expect(formatStudentExamIdentity('ครูเมล', '123').valid).toBe(false);
+
+    const digitsOnly = formatStudentThreeDigitIdentity('045');
+    expect(digitsOnly.valid).toBe(true);
+    expect(digitsOnly.formatted).toBe('รหัส #045');
+    expect(formatStudentThreeDigitIdentity('45').valid).toBe(false);
   });
 
   it('parses Thai numerals and bottom bulk answer keys accurately', () => {

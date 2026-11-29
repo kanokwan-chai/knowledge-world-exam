@@ -50,6 +50,23 @@ export async function fetchUserProfile(userId: string): Promise<Profile | null> 
   return data;
 }
 
+export async function fetchRegisteredTeacherAccounts(): Promise<
+  Array<{ id: string; email: string; display_name: string }>
+> {
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('id, email, display_name')
+    .eq('role', 'teacher')
+    .not('email', 'is', null)
+    .order('created_at', { ascending: false })
+    .limit(10);
+
+  if (error || !data) return [];
+  return data.filter((r): r is { id: string; email: string; display_name: string } =>
+    Boolean(r.email)
+  );
+}
+
 export async function updateProfileDisplayName(userId: string, displayName: string): Promise<Profile> {
   const { data, error } = await supabase
     .from('profiles')
@@ -1650,6 +1667,8 @@ export interface TeacherStudentActivitySummary {
 
 function normalizeNicknameKey(nickname: string): string {
   const cleaned = (nickname || '').trim().replace(/\s+/g, ' ');
+  const codeOnly = cleaned.match(/^รหัส\s*#(\d{3})$/);
+  if (codeOnly) return `รหัส#${codeOnly[1]}`;
   const m = cleaned.match(/^(.+?)\s*\(#(\d{3})\)$/);
   if (m) return `${m[1].trim().toLowerCase()}#${m[2]}`;
   return cleaned.toLowerCase();

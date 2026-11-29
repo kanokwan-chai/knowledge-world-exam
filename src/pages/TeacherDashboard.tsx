@@ -86,6 +86,7 @@ import {
   exportDetailedRoomReportExcel,
   exportScoresToCSV,
   fetchClassroomStudents,
+  fetchRegisteredTeacherAccounts,
   fetchRoomDetailedReport,
   fetchRoomScoreReport,
   fetchTeacherClassrooms,
@@ -120,12 +121,27 @@ export const TeacherDashboard: React.FC = () => {
 
   // Teacher Auth Form State (inside Teacher Portal)
   const [teacherAuthMode, setTeacherAuthMode] = useState<'signin' | 'signup'>('signin');
-  const [teacherEmail, setTeacherEmail] = useState('');
+  const [teacherEmail, setTeacherEmail] = useState(() => {
+    try {
+      return window.localStorage.getItem('kw_last_teacher_email') || '';
+    } catch {
+      return '';
+    }
+  });
   const [teacherPassword, setTeacherPassword] = useState('');
   const [teacherDisplayName, setTeacherDisplayName] = useState('');
   const [showTeacherAuthBox, setShowTeacherAuthBox] = useState(true);
   const [authBoxError, setAuthBoxError] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [registeredTeachers, setRegisteredTeachers] = useState<
+    Array<{ id: string; email: string; display_name: string }>
+  >([]);
+  const [resetEmailNotice, setResetEmailNotice] = useState<string | null>(null);
+  const [recoveryMode, setRecoveryMode] = useState<boolean>(false);
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState<string>('');
+  const [showCreateQuizForm, setShowCreateQuizForm] = useState<boolean>(false);
+  const [showSmartPaste, setShowSmartPaste] = useState<boolean>(false);
+  const [showSingleEditor, setShowSingleEditor] = useState<boolean>(false);
 
   // Teacher Master Security Passcode Gate State
   const [gateUnlocked, setGateUnlocked] = useState<boolean>(() => isTeacherGateUnlocked());
@@ -187,6 +203,22 @@ export const TeacherDashboard: React.FC = () => {
   useEffect(() => {
     setDemoDataEnabled(false);
     verifySupabaseConnectionHealth().then(setDbHealth).catch(() => null);
+    fetchRegisteredTeacherAccounts()
+      .then((list) => {
+        setRegisteredTeachers(list);
+        setTeacherEmail((prev) => prev || list[0]?.email || '');
+      })
+      .catch(() => null);
+
+    if (window.location.hash.includes('type=recovery')) {
+      setRecoveryMode(true);
+    }
+    const { data: authSub } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true);
+      }
+    });
+
     const syncGate = () => {
       const unlocked = isTeacherGateUnlocked();
       setGateUnlocked(unlocked);
@@ -196,7 +228,10 @@ export const TeacherDashboard: React.FC = () => {
       }
     };
     window.addEventListener('kw-teacher-gate-changed', syncGate);
-    return () => window.removeEventListener('kw-teacher-gate-changed', syncGate);
+    return () => {
+      window.removeEventListener('kw-teacher-gate-changed', syncGate);
+      authSub.subscription.unsubscribe();
+    };
   }, []);
 
   // Classroom Form
@@ -761,11 +796,17 @@ export const TeacherDashboard: React.FC = () => {
     setActionLoading(true);
     setError(null);
     setAuthBoxError(null);
+    setResetEmailNotice(null);
     try {
       if (teacherAuthMode === 'signin') {
         await signIn(teacherEmail, teacherPassword);
       } else {
         await signUp(teacherEmail, teacherPassword, teacherDisplayName || 'คุณครู Knowledge World', 'teacher');
+      }
+      try {
+        window.localStorage.setItem('kw_last_teacher_email', teacherEmail.trim());
+      } catch {
+        // ignore
       }
       soundEngine.playPowerUpSound();
       setShowTeacherAuthBox(false);
@@ -779,30 +820,75 @@ export const TeacherDashboard: React.FC = () => {
     }
   };
 
+  const handleSendPasswordReset = async () => {
+    const cleanEmail = teacherEmail.trim();
+    if (!cleanEmail) {
+      setAuthBoxError('กรุณาเลือกหรือกรอกอีเมลคุณครูก่อนกดส่งลิงก์รีเซ็ตรหัสผ่าน');
+      return;
+    }
+    setActionLoading(true);
+    setAuthBoxError(null);
+    setResetEmailNotice(null);
+    try {
+      const { error: rstErr } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: `${window.location.origin}/teacher`,
+      });
+      if (rstErr) throw new Error(rstErr.message);
+      soundEngine.playCoinSound();
+      setResetEmailNotice(
+        `📧 ส่งลิงก์ตั้งรหัสผ่านใหม่ไปที่ ${cleanEmail} แล้ว! กรุณาเช็คกล่องจดหมาย (หรือ Junk/Spam)`
+      );
+    } catch (err) {
+      setAuthBoxError(
+        err instanceof Error ? err.message : 'ไม่สามารถส่งลิงก์รีเซ็ตรหัสผ่านได้'
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleSaveRecoveryPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (recoveryNewPassword.trim().length < 6) {
+      setError('รหัสผ่านใหม่ต้องยาวอย่างน้อย 6 ตัวอักษร');
+      return;
+    }
+    setActionLoading(true);
+    setError(null);
+    try {
+      const { error: updErr } = await supabase.auth.updateUser({
+        password: recoveryNewPassword.trim(),
+      });
+      if (updErr) throw new Error(updErr.message);
+      soundEngine.playPowerUpSound();
+      setRecoveryMode(false);
+      setRecoveryNewPassword('');
+      setSaveSuccess('✅ เปลี่ยนรหัสผ่านใหม่เรียบร้อยแล้ว!');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ตั้งรหัสผ่านใหม่ไม่สำเร็จ');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const avgOverallScore =
     history.length > 0
       ? Math.round(history.reduce((acc, h) => acc + Number(h.average_score || 0), 0) / history.length)
       : 0;
 
   return (
-    <div className="max-w-7xl mx-auto px-4 py-8 pb-24 space-y-8">
-      {/* Live Database Connection Health Diagnostic Banner */}
-      {dbHealth && (
+    <div className="max-w-7xl mx-auto px-4 py-6 pb-24 space-y-6">
+      {/* Only show DB Diagnostic Banner if there is actually an issue */}
+      {dbHealth && (!dbHealth.connected || !dbHealth.tablesReady) && (
         <div
           className={`card-game p-4 flex flex-wrap items-center justify-between gap-3 ${
-            dbHealth.connected && dbHealth.tablesReady
-              ? 'bg-emerald-100 border-emerald-700'
-              : dbHealth.isConfigured
-                ? 'bg-amber-100 border-amber-700'
-                : 'bg-red-100 border-red-700'
+            dbHealth.isConfigured
+              ? 'bg-amber-100 border-amber-700'
+              : 'bg-red-100 border-red-700'
           }`}
         >
           <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
-            <span>
-              {dbHealth.connected && dbHealth.tablesReady
-                ? '🟢 สถานะฐานข้อมูล Supabase: '
-                : '🟠 สถานะฐานข้อมูล Supabase: '}
-            </span>
+            <span>🟠 สถานะฐานข้อมูล Supabase:</span>
             <span>{dbHealth.message}</span>
           </div>
           <div className="flex items-center gap-2">
@@ -832,133 +918,205 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Connection / Teacher Auth Guide Banner if not logged in yet */}
+      {/* Password Recovery Setter (Shown after clicking reset link from email) */}
+      {recoveryMode && (
+        <form
+          onSubmit={handleSaveRecoveryPassword}
+          className="card-game p-5 bg-emerald-50 border-4 border-emerald-700 flex flex-wrap items-end justify-between gap-3"
+        >
+          <div className="flex-1 min-w-[240px]">
+            <label className="block text-sm font-extrabold text-emerald-950 mb-1">
+              🔑 ตั้งรหัสผ่านใหม่สำหรับบัญชีคุณครู ({user?.email || teacherEmail})
+            </label>
+            <input
+              type="password"
+              minLength={6}
+              value={recoveryNewPassword}
+              onChange={(e) => setRecoveryNewPassword(e.target.value)}
+              placeholder="กรอกรหัสผ่านใหม่อย่างน้อย 6 ตัวอักษร"
+              className="w-full rounded-xl border-2 border-slate-900 px-3.5 py-2 text-sm font-bold bg-white"
+              required
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="submit" disabled={actionLoading} className="btn-game-green text-xs py-2.5 px-5">
+              บันทึกรหัสผ่านใหม่
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecoveryMode(false)}
+              className="px-3 py-2 rounded-xl border-2 border-slate-900 bg-white text-xs font-bold"
+            >
+              ปิด
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Teacher Sign-In Box with 1-Click Saved Account Selector & Password Reset */}
       {(!isSupabaseConfigured || !user) && (
-        <div id="teacher-auth-section" className="card-game p-5 bg-amber-100 space-y-4">
+        <div id="teacher-auth-section" className="card-game p-5 bg-amber-50 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-sm font-bold text-slate-900">
-              {!isSupabaseConfigured ? (
-                <span>
-                  💡 <strong>ขั้นตอนสำหรับคุณครู:</strong> 1) กดปุ่ม{' '}
-                  <strong className="text-kw-red">"⚙️ ตั้งค่าเชื่อม Supabase DB"</strong>{' '}
-                  มุมขวาบนสุดเพื่อเชื่อมฐานข้อมูล 2) กดปุ่มเข้าสู่ระบบ/สมัครสมาชิกครูด้านขวา
-                </span>
-              ) : (
-                <span>
-                  💡 <strong>ระบบเฉพาะคุณครู (Teacher Portal):</strong> กรุณาเข้าสู่ระบบหรือสมัครบัญชีคุณครูเพื่อบันทึกชุดข้อสอบและเปิดห้องแข่งขัน
-                </span>
-              )}
+              🔑 <strong>เข้าสู่ระบบบัญชีคุณครู:</strong> เลือกบัญชีที่เคยสมัครไว้ด้านล่าง หรือกรอกอีเมลเพื่อจัดการข้อสอบ
             </div>
             <button
               type="button"
               onClick={() => setShowTeacherAuthBox((v) => !v)}
-              className="btn-game-blue text-xs py-2 px-4"
+              className="px-3 py-1.5 rounded-xl bg-white border-2 border-slate-900 text-xs font-extrabold"
             >
-              {showTeacherAuthBox ? 'ซ่อนฟอร์มเข้าสู่ระบบครู' : '🔑 เข้าสู่ระบบ / สมัครสมาชิกคุณครู'}
+              {showTeacherAuthBox ? 'ย่อลง' : 'เปิดฟอร์มเข้าสู่ระบบ'}
             </button>
           </div>
 
           {showTeacherAuthBox && (
             <form
               onSubmit={handleTeacherAuth}
-              className="p-4 rounded-2xl bg-white border-3 border-slate-900 grid grid-cols-1 md:grid-cols-4 gap-3 items-end"
+              className="p-4 sm:p-5 rounded-2xl bg-white border-3 border-slate-900 space-y-4"
             >
-              <div className="md:col-span-4 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setTeacherAuthMode('signin')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold border-2 border-slate-900 ${
-                    teacherAuthMode === 'signin' ? 'bg-kw-blue text-white' : 'bg-slate-100'
-                  }`}
-                >
-                  เข้าสู่ระบบครู (Sign In)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTeacherAuthMode('signup')}
-                  className={`px-3 py-1 rounded-lg text-xs font-bold border-2 border-slate-900 ${
-                    teacherAuthMode === 'signup' ? 'bg-kw-orange text-white' : 'bg-slate-100'
-                  }`}
-                >
-                  สมัครบัญชีคุณครูใหม่ (Sign Up)
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTeacherAuthMode('signin')}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border-2 border-slate-900 ${
+                      teacherAuthMode === 'signin' ? 'bg-kw-blue text-white' : 'bg-slate-100'
+                    }`}
+                  >
+                    เข้าสู่ระบบครู (Sign In)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeacherAuthMode('signup')}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border-2 border-slate-900 ${
+                      teacherAuthMode === 'signup' ? 'bg-kw-orange text-white' : 'bg-slate-100'
+                    }`}
+                  >
+                    สมัครบัญชีใหม่ (Sign Up)
+                  </button>
+                </div>
+
+                {teacherAuthMode === 'signin' && (
+                  <button
+                    type="button"
+                    disabled={actionLoading}
+                    onClick={handleSendPasswordReset}
+                    className="text-xs font-extrabold text-kw-blue underline hover:text-slate-900"
+                  >
+                    ลืมรหัสผ่านอีเมลนี้? ส่งลิงก์ตั้งรหัสใหม่
+                  </button>
+                )}
               </div>
 
-              {teacherAuthMode === 'signup' && (
-                <div>
-                  <label className="block text-xs font-bold mb-1">ชื่อคุณครู (2-28 ตัวอักษร)</label>
-                  <input
-                    type="text"
-                    minLength={2}
-                    maxLength={28}
-                    value={teacherDisplayName}
-                    onChange={(e) => setTeacherDisplayName(e.target.value)}
-                    placeholder="เช่น ครูสมชาย ใจดี"
-                    className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm"
-                    required
-                  />
+              {/* 1-Click Saved Teacher Account Picker (Helps immediately when forgetting which email was used!) */}
+              {teacherAuthMode === 'signin' && registeredTeachers.length > 0 && (
+                <div className="p-3 rounded-xl bg-sky-50 border-2 border-sky-200 space-y-1.5">
+                  <div className="text-xs font-extrabold text-slate-800">
+                    📧 บัญชีคุณครูที่พบในระบบ (คลิกเลือกได้เลย ไม่ต้องพิมพ์เอง):
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {registeredTeachers.map((acc) => {
+                      const active = teacherEmail.trim().toLowerCase() === acc.email.toLowerCase();
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => {
+                            soundEngine.playClickSound();
+                            setTeacherEmail(acc.email);
+                            setAuthBoxError(null);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl border-2 border-slate-900 text-xs font-extrabold transition ${
+                            active
+                              ? 'bg-kw-yellow text-slate-900 shadow-sm'
+                              : 'bg-white text-slate-700 hover:bg-amber-50'
+                          }`}
+                        >
+                          {acc.display_name ? `${acc.display_name} (${acc.email})` : acc.email}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 
-              <div>
-                <label className="block text-xs font-bold mb-1">อีเมลคุณครู</label>
-                <input
-                  type="email"
-                  value={teacherEmail}
-                  onChange={(e) => setTeacherEmail(e.target.value)}
-                  placeholder="teacher@school.ac.th"
-                  className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm"
-                  required
-                />
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                {teacherAuthMode === 'signup' && (
+                  <div className="md:col-span-3">
+                    <label className="block text-xs font-bold mb-1">ชื่อคุณครู</label>
+                    <input
+                      type="text"
+                      minLength={2}
+                      maxLength={28}
+                      value={teacherDisplayName}
+                      onChange={(e) => setTeacherDisplayName(e.target.value)}
+                      placeholder="เช่น ครูเมล"
+                      className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-semibold"
+                      required
+                    />
+                  </div>
+                )}
+
+                <div className={teacherAuthMode === 'signup' ? 'md:col-span-4' : 'md:col-span-5'}>
+                  <label className="block text-xs font-bold mb-1">อีเมลคุณครู</label>
+                  <input
+                    type="email"
+                    value={teacherEmail}
+                    onChange={(e) => setTeacherEmail(e.target.value)}
+                    placeholder="teacher@gmail.com"
+                    className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-bold"
+                    required
+                  />
+                </div>
+
+                <div className={teacherAuthMode === 'signup' ? 'md:col-span-3' : 'md:col-span-4'}>
+                  <label className="block text-xs font-bold mb-1">รหัสผ่านอีเมล</label>
+                  <input
+                    type="password"
+                    minLength={6}
+                    value={teacherPassword}
+                    onChange={(e) => setTeacherPassword(e.target.value)}
+                    placeholder="กรอกรหัสผ่าน..."
+                    className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-bold"
+                    required
+                  />
+                </div>
+
+                <div className={teacherAuthMode === 'signup' ? 'md:col-span-2' : 'md:col-span-3'}>
+                  <button
+                    type="submit"
+                    disabled={actionLoading || !isSupabaseConfigured}
+                    className="btn-game-green w-full text-xs py-2.5"
+                  >
+                    {actionLoading
+                      ? 'กำลังเข้าสู่ระบบ...'
+                      : teacherAuthMode === 'signin'
+                        ? 'เข้าสู่ระบบคุณครู'
+                        : 'สมัครบัญชีครู'}
+                  </button>
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold mb-1">รหัสผ่าน</label>
-                <input
-                  type="password"
-                  minLength={6}
-                  value={teacherPassword}
-                  onChange={(e) => setTeacherPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm"
-                  required
-                />
-              </div>
-
-              <div>
-                <button
-                  type="submit"
-                  disabled={actionLoading || !isSupabaseConfigured}
-                  className="btn-game-green w-full text-xs py-2.5"
-                >
-                  {actionLoading
-                    ? 'กำลังดำเนินการ...'
-                    : teacherAuthMode === 'signin'
-                      ? 'เข้าสู่ระบบคุณครู'
-                      : 'ยืนยันสมัครบัญชีคุณครู'}
-                </button>
-              </div>
+              {resetEmailNotice && (
+                <div className="p-3 rounded-xl bg-emerald-100 border-2 border-emerald-600 text-emerald-950 text-xs font-bold">
+                  {resetEmailNotice}
+                </div>
+              )}
 
               {authBoxError && (
-                <div className="md:col-span-4 p-3.5 rounded-xl bg-red-100 border-2 border-red-600 text-red-900 text-xs font-bold space-y-2.5">
+                <div className="p-3.5 rounded-xl bg-red-100 border-2 border-red-600 text-red-900 text-xs font-bold space-y-2">
                   <div className="flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{authBoxError}</span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    {(() => {
-                      const projectRef = getSupabaseProjectRef();
-                      return projectRef ? (
-                        <a
-                          href={`https://supabase.com/dashboard/project/${projectRef}/auth/providers`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="px-3 py-1.5 rounded-lg bg-emerald-500 text-white border-2 border-slate-900 font-extrabold text-xs inline-flex items-center gap-1"
-                        >
-                          ⚙️ เปิดหน้าเปิดสวิตช์ Email Provider บน Supabase
-                        </a>
-                      ) : null;
-                    })()}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={handleSendPasswordReset}
+                      className="px-3 py-1.5 rounded-lg bg-kw-blue text-white border-2 border-slate-900 font-extrabold text-xs"
+                    >
+                      📧 ส่งลิงก์ตั้งรหัสผ่านใหม่เข้าอีเมลนี้
+                    </button>
                     <button
                       type="button"
                       onClick={async () => {
@@ -969,22 +1127,9 @@ export const TeacherDashboard: React.FC = () => {
                       className="px-3 py-1.5 rounded-lg bg-kw-yellow text-slate-900 border-2 border-slate-900 font-extrabold text-xs"
                     >
                       {copiedAuthFixSql
-                        ? '✅ คัดลอกแล้ว! นำไปวางใน Supabase SQL Editor แล้วกด RUN'
-                        : '📋 คัดลอก SQL แก้ปัญหาสมัครครู & ยืนยันบัญชีอัตโนมัติ'}
+                        ? '✅ คัดลอก SQL แล้ว!'
+                        : '📋 คัดลอก SQL ยืนยันบัญชีครูอัตโนมัติ'}
                     </button>
-                    {teacherAuthMode === 'signup' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTeacherAuthMode('signin');
-                          setAuthBoxError(null);
-                          setError(null);
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-kw-blue text-white border-2 border-slate-900 font-extrabold text-xs"
-                      >
-                        🔑 สลับไปเข้าสู่ระบบ (Sign In)
-                      </button>
-                    )}
                   </div>
                 </div>
               )}
@@ -993,28 +1138,63 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Header Banner */}
-      <div className="card-game p-6 bg-gradient-to-r from-amber-100 via-kw-cream to-sky-100 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-kw-orange text-white text-xs font-extrabold border-2 border-slate-900">
-            <Sparkles className="w-3.5 h-3.5" /> TEACHER COMMAND CASTLE
-          </span>
-          <h1 className="font-game text-3xl font-extrabold text-slate-900 mt-1">
-            สวัสดีคุณครู {profile?.display_name || user?.email || '(โหมดจัดการข้อสอบ)'}
+      {/* Clean, Easy-to-Scan Top Command Header */}
+      <div className="card-game p-5 sm:p-6 bg-gradient-to-r from-kw-cream via-amber-50 to-sky-50 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100 text-emerald-900 text-xs font-extrabold border-2 border-slate-900">
+              <span className="w-2 h-2 rounded-full bg-emerald-600" />
+              <span>ระบบจัดการข้อสอบคุณครู</span>
+            </span>
+            {user?.email && (
+              <span className="px-2.5 py-1 rounded-full bg-white text-slate-700 text-xs font-bold border border-slate-300">
+                {user.email}
+              </span>
+            )}
+          </div>
+
+          <h1 className="font-game text-2xl sm:text-3xl font-extrabold text-slate-900">
+            สวัสดีคุณครู {profile?.display_name || user?.email?.split('@')[0] || ''}
           </h1>
-          <p className="text-sm text-slate-700">
-            จัดการห้องเรียน สร้างบล็อกคำถาม เปิดห้องแข่งขันด้วย QR Code และดาวน์โหลดรายงานผลคะแนน
-          </p>
+
+          {/* Compact Inline Summary Badges (Replaces giant cluttered KPI boxes) */}
+          <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold pt-0.5">
+            <span className="px-3 py-1 rounded-xl bg-white border-2 border-slate-900 text-slate-900">
+              📚 ชุดข้อสอบ: {quizzes.length} ชุด
+            </span>
+            <span className="px-3 py-1 rounded-xl bg-white border-2 border-slate-900 text-slate-900">
+              📝 จัดสอบแล้ว: {Math.max(examRooms.length, history.length)} รอบ
+            </span>
+            <span className="px-3 py-1 rounded-xl bg-white border-2 border-slate-900 text-slate-900">
+              👨‍🎓 นักเรียนทั้งหมด: {studentDirectory.length} คน
+            </span>
+            {avgOverallScore > 0 && (
+              <span className="px-3 py-1 rounded-xl bg-white border-2 border-slate-900 text-slate-700">
+                ⭐ เฉลี่ย: {avgOverallScore.toLocaleString()} EXP
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {quizzes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => handleLaunchGameRoom(selectedQuiz || quizzes[0])}
+              disabled={actionLoading}
+              className="btn-game-green text-sm py-2.5 px-5 flex items-center gap-1.5"
+            >
+              <Play className="w-4 h-4 fill-white" />
+              <span>เปิดห้องสอบทันที</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowChangeCodeModal((v) => !v)}
-            className="px-3.5 py-2.5 rounded-2xl bg-amber-100 hover:bg-kw-yellow text-slate-900 font-game font-extrabold text-xs border-2 border-slate-900 flex items-center gap-1.5 shadow-sm"
+            className="px-3.5 py-2.5 rounded-2xl bg-white hover:bg-kw-yellow text-slate-900 font-game font-extrabold text-xs border-2 border-slate-900 flex items-center gap-1.5"
           >
             <KeyRound className="w-4 h-4 text-kw-red" />
-            <span>🔑 เปลี่ยนรหัสเข้าหน้าครู</span>
+            <span>รหัสหน้าครู</span>
           </button>
           <button
             type="button"
@@ -1025,41 +1205,8 @@ export const TeacherDashboard: React.FC = () => {
             className="px-3.5 py-2.5 rounded-2xl bg-slate-900 text-kw-yellow font-game font-bold text-xs border-2 border-slate-900 flex items-center gap-1.5"
           >
             <Lock className="w-4 h-4" />
-            <span>ล็อกหน้าจอครู</span>
+            <span>ล็อกหน้าจอ</span>
           </button>
-          <button
-            type="button"
-            onClick={() =>
-              exportQuestionByQuestionExcel(
-                demoStudents,
-                selectedQuiz?.title || 'แบบทดสอบ_KnowledgeWorld',
-                selectedQuiz?.questions?.length || 5
-              )
-            }
-            className="btn-game-green text-xs py-2.5 px-4 flex items-center gap-1.5"
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            <span>ดาวน์โหลด Excel (.xls)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('quizzes')}
-            className="btn-game-yellow text-sm py-2.5 px-4 flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            <span>สร้างคำถาม / ชุดข้อสอบ</span>
-          </button>
-          {quizzes.length > 0 && (
-            <button
-              type="button"
-              onClick={() => handleLaunchGameRoom(selectedQuiz || quizzes[0])}
-              disabled={actionLoading}
-              className="btn-game-red text-sm py-2.5 px-5 flex items-center gap-1.5"
-            >
-              <Play className="w-4 h-4 fill-white" />
-              <span>เริ่มเปิดห้องเกมทันที!</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -1155,44 +1302,13 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-        <div className="card-game p-4 text-center">
-          <School className="w-6 h-6 mx-auto text-kw-blue mb-1" />
-          <div className="font-game text-3xl font-extrabold">{classrooms.length}</div>
-          <div className="text-xs font-bold text-slate-600">จำนวนห้องเรียน</div>
-        </div>
-        <div className="card-game p-4 text-center">
-          <Users className="w-6 h-6 mx-auto text-kw-green mb-1" />
-          <div className="font-game text-3xl font-extrabold">{classroomStudents.length}</div>
-          <div className="text-xs font-bold text-slate-600">นักเรียนในห้องที่เลือก</div>
-        </div>
-        <div className="card-game p-4 text-center">
-          <BookOpen className="w-6 h-6 mx-auto text-kw-orange mb-1" />
-          <div className="font-game text-3xl font-extrabold">{quizzes.length}</div>
-          <div className="text-xs font-bold text-slate-600">จำนวนชุดคำถาม</div>
-        </div>
-        <div className="card-game p-4 text-center">
-          <Play className="w-6 h-6 mx-auto text-kw-red mb-1" />
-          <div className="font-game text-3xl font-extrabold">{Math.max(examRooms.length, history.length)}</div>
-          <div className="text-xs font-bold text-slate-600">จำนวนครั้งที่จัดสอบแล้ว</div>
-        </div>
-        <div className="card-game p-4 text-center col-span-2 md:col-span-1">
-          <BarChart3 className="w-6 h-6 mx-auto text-purple-600 mb-1" />
-          <div className="font-game text-3xl font-extrabold">{avgOverallScore.toLocaleString()}</div>
-          <div className="text-xs font-bold text-slate-600">คะแนนเฉลี่ยรวม</div>
-        </div>
-      </div>
-
-      {/* Navigation Tabs */}
-      <div className="flex overflow-x-auto no-scrollbar gap-2 border-b-4 border-slate-900 pb-2 sm:flex-wrap sm:pb-3">
+      {/* Streamlined 4-Tab Navigation (Clean & Easy to Scan) */}
+      <div className="flex overflow-x-auto no-scrollbar gap-2 border-b-4 border-slate-900 pb-2.5 sm:flex-wrap">
         {[
-          { id: 'live_matrix', label: '📊 แดชบอร์ดคะแนนเรียลไทม์ข้อต่อข้อ & 3D Battle', icon: Swords },
-          { id: 'quizzes', label: 'จัดการชุดคำถาม / ตั้งเวลารายข้อ', icon: BookOpen },
-          { id: 'students', label: `👨‍🎓 ข้อมูลนักเรียนรายคน (${studentDirectory.length})`, icon: Users },
-          { id: 'overview', label: 'ภาพรวม & กราฟผลการเรียน', icon: BarChart3 },
-          { id: 'classrooms', label: 'ห้องเรียน', icon: School },
-          { id: 'history', label: 'ประวัติการจัดสอบ & รายงาน Excel', icon: History },
+          { id: 'quizzes', label: `📚 ชุดข้อสอบ & แก้ไขโจทย์ (${quizzes.length})`, icon: BookOpen },
+          { id: 'history', label: `📊 ประวัติผลสอบ & โหลด Excel (${examRooms.length})`, icon: History },
+          { id: 'students', label: `👨‍🎓 ทะเบียนนักเรียน (${studentDirectory.length})`, icon: Users },
+          { id: 'classrooms', label: `🏫 ห้องเรียน (${classrooms.length})`, icon: School },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -1216,300 +1332,258 @@ export const TeacherDashboard: React.FC = () => {
       {loading ? (
         <div className="card-game p-12 text-center">
           <Loader2 className="w-10 h-10 animate-spin mx-auto text-kw-blue mb-2" />
-          <p className="font-bold text-slate-700">กำลังโหลดข้อมูลจากฐานข้อมูล Supabase...</p>
+          <p className="font-bold text-slate-700">กำลังโหลดข้อมูลข้อสอบของคุณครู...</p>
         </div>
       ) : null}
 
-      {/* TAB 0: LIVE QUESTION-BY-QUESTION MATRIX & 3D BATTLE ARENA */}
-      {!loading && activeTab === 'live_matrix' && (
-        <RealtimeExamAndBattleArena
-          quizTitle={selectedQuiz?.title || 'แบบทดสอบ Knowledge World'}
-          totalQuestions={selectedQuiz?.questions?.length || 5}
-          students={demoStudents}
-          onStudentsChange={setDemoStudents}
-          battleLogs={demoBattleLogs}
-          onBattleLogsChange={setDemoBattleLogs}
-          isDemoActive={demoEnabled}
-          onClearDemoData={handleClearDemoData}
-          onRestoreDemoData={handleRestoreDemoData}
-        />
-      )}
-
-      {/* TAB 1: OVERVIEW & ANALYTICS */}
-      {!loading && activeTab === 'overview' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Quick Launch Quizzes */}
-          <div className="lg:col-span-7 card-game p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-game text-2xl font-bold">ชุดคำถามพร้อมเปิดห้องแข่งขัน</h2>
-              <button
-                type="button"
-                onClick={() => setActiveTab('quizzes')}
-                className="text-xs font-extrabold text-kw-blue underline"
-              >
-                + สร้างชุดคำถามใหม่
-              </button>
-            </div>
-
-            {quizzes.length === 0 ? (
-              <div className="p-8 rounded-2xl bg-slate-100 border-2 border-dashed border-slate-400 text-center space-y-3">
-                <p className="font-bold text-slate-700">ยังไม่มีชุดคำถามในระบบ</p>
+      {/* TAB 1: QUIZ & QUESTION BUILDER (Clean Layout — Quiz List Left, Questions Immediately Visible Right!) */}
+      {!loading && activeTab === 'quizzes' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left: Select Quiz List FIRST + Collapsible Create Quiz Form */}
+          <div className="lg:col-span-4 space-y-4">
+            <div className="card-game p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2 border-b-2 border-slate-200 pb-2.5">
+                <h3 className="font-game text-lg font-extrabold text-slate-900">
+                  ชุดข้อสอบทั้งหมด ({quizzes.length})
+                </h3>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('quizzes')}
-                  className="btn-game-yellow text-sm py-2 px-4"
+                  onClick={() => setShowCreateQuizForm((v) => !v)}
+                  className="btn-game-blue text-xs py-1.5 px-3 flex items-center gap-1"
                 >
-                  สร้างชุดคำถามแรกของคุณครู
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{showCreateQuizForm ? 'ซ่อนฟอร์ม' : 'สร้างชุดใหม่'}</span>
                 </button>
               </div>
-            ) : (
-              <div className="space-y-3">
-                {quizzes.map((qz) => (
-                  <div
-                    key={qz.id}
-                    className="p-4 rounded-2xl bg-white border-3 border-slate-900 flex flex-wrap items-center justify-between gap-3"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2.5 py-0.5 rounded-full bg-sky-100 border border-slate-900 text-[11px] font-bold">
-                          {qz.subject}
-                        </span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-amber-100 border border-slate-900 text-[11px] font-bold">
-                          {qz.questions?.length ?? 0} ข้อ
-                        </span>
-                      </div>
-                      <h3 className="font-game text-lg font-extrabold mt-1">{qz.title}</h3>
-                      <p className="text-xs text-slate-600">{qz.description || 'พร้อมสำหรับการแข่งขัน'}</p>
-                    </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedQuiz(qz);
-                          setActiveTab('quizzes');
-                        }}
-                        className="px-3 py-2 rounded-xl border-2 border-slate-900 bg-slate-100 hover:bg-slate-200 text-xs font-bold"
-                      >
-                        แก้ไขคำถาม
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleLaunchGameRoom(qz)}
-                        className="btn-game-green text-xs py-2 px-4 flex items-center gap-1"
-                      >
-                        <Play className="w-4 h-4 fill-white" />
-                        <span>เปิดห้องเกม (QR/PIN)</span>
-                      </button>
-                    </div>
+              {(showCreateQuizForm || quizzes.length === 0) && (
+                <form
+                  onSubmit={async (e) => {
+                    await handleCreateQuiz(e);
+                    setShowCreateQuizForm(false);
+                  }}
+                  className="p-3.5 rounded-2xl bg-sky-50 border-2 border-slate-900 space-y-2.5"
+                >
+                  <div className="font-game text-sm font-extrabold text-slate-900">
+                    + สร้างชุดข้อสอบใหม่
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                  <input
+                    type="text"
+                    value={quizTitle}
+                    onChange={(e) => setQuizTitle(e.target.value)}
+                    placeholder="ชื่อชุดข้อสอบ เช่น แบบทดสอบเรื่อง Stack"
+                    className="w-full rounded-xl border-2 border-slate-900 bg-white px-3 py-2 text-sm font-semibold"
+                    required
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={quizSubject}
+                      onChange={(e) => setQuizSubject(e.target.value)}
+                      placeholder="วิชา / หมวดหมู่"
+                      className="w-full rounded-xl border-2 border-slate-900 bg-white px-3 py-1.5 text-xs font-semibold"
+                    />
+                    <input
+                      type="text"
+                      value={quizDesc}
+                      onChange={(e) => setQuizDesc(e.target.value)}
+                      placeholder="คำอธิบายสั้นๆ (ถ้ามี)"
+                      className="w-full rounded-xl border-2 border-slate-900 bg-white px-3 py-1.5 text-xs font-semibold"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={actionLoading}
+                    className="btn-game-green w-full text-xs py-2"
+                  >
+                    บันทึกชุดข้อสอบใหม่
+                  </button>
+                </form>
+              )}
 
-          {/* Learning Analytics Chart */}
-          <div className="lg:col-span-5 card-game p-6 space-y-4">
-            <h2 className="font-game text-2xl font-bold">กราฟความแม่นยำผลการเรียนล่าสุด</h2>
-            {history.length === 0 ? (
-              <div className="p-8 rounded-2xl bg-slate-100 border-2 border-dashed border-slate-400 text-center text-sm text-slate-600 font-semibold">
-                เมื่อจัดเกมเสร็จสิ้น กราฟวิเคราะห์คะแนนและความแม่นยำรายเกมจะแสดงที่นี่
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {history.slice(0, 6).map((h) => (
-                  <div key={h.id} className="space-y-1">
-                    <div className="flex justify-between text-xs font-bold">
-                      <span className="truncate max-w-[60%]">{h.quizzes?.title || 'Quiz Game'}</span>
-                      <span>
-                        ความแม่นยำ {h.average_accuracy}% | เฉลี่ย {Math.round(h.average_score)} pts
-                      </span>
-                    </div>
-                    <div className="w-full h-4 rounded-full bg-slate-200 border-2 border-slate-900 overflow-hidden">
+              <div className="space-y-2.5 max-h-[540px] overflow-y-auto pr-1">
+                {quizzes.length === 0 ? (
+                  <p className="text-xs font-semibold text-slate-500 text-center py-4">
+                    ยังไม่มีชุดข้อสอบ กรอกชื่อชุดด้านบนเพื่อเริ่มสร้างได้เลยครับ
+                  </p>
+                ) : (
+                  quizzes.map((qz) => {
+                    const isSelected = selectedQuiz?.id === qz.id;
+                    return (
                       <div
-                        className="h-full bg-kw-green transition-all duration-500"
-                        style={{ width: `${Math.min(100, Math.max(8, Number(h.average_accuracy)))}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: QUIZ & QUESTION BUILDER */}
-      {!loading && activeTab === 'quizzes' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left: Create Quiz & Select Quiz List */}
-          <div className="lg:col-span-4 space-y-6">
-            <form onSubmit={handleCreateQuiz} className="card-game p-5 space-y-3">
-              <h3 className="font-game text-xl font-bold border-b-2 border-slate-200 pb-2">
-                + สร้างชุดคำถามใหม่
-              </h3>
-              <div>
-                <label className="block text-xs font-bold mb-1">ชื่อชุดคำถาม</label>
-                <input
-                  type="text"
-                  value={quizTitle}
-                  onChange={(e) => setQuizTitle(e.target.value)}
-                  placeholder="เช่น ตะลุยด่านวิทยาศาสตร์ ม.1"
-                  className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-semibold"
-                  required
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold mb-1">วิชา / หมวดหมู่</label>
-                <input
-                  type="text"
-                  value={quizSubject}
-                  onChange={(e) => setQuizSubject(e.target.value)}
-                  className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-semibold"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold mb-1">คำอธิบายเพิ่มเติม (ถ้ามี)</label>
-                <input
-                  type="text"
-                  value={quizDesc}
-                  onChange={(e) => setQuizDesc(e.target.value)}
-                  placeholder="เช่น สอบกลางภาค บทที่ 1–3"
-                  className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-semibold"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={actionLoading}
-                className="btn-game-blue w-full text-sm py-2.5"
-              >
-                สร้างชุดคำถาม
-              </button>
-            </form>
-
-            {/* Quiz List */}
-            <div className="card-game p-5 space-y-3">
-              <h3 className="font-game text-lg font-bold">รายการชุดคำถามทั้งหมด ({quizzes.length})</h3>
-              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                {quizzes.map((qz) => (
-                  <div
-                    key={qz.id}
-                    onClick={() => setSelectedQuiz(qz)}
-                    className={`p-3 rounded-2xl border-2 border-slate-900 cursor-pointer transition ${
-                      selectedQuiz?.id === qz.id ? 'bg-kw-yellow' : 'bg-white hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-sm truncate">{qz.title}</span>
-                      <span className="text-xs font-extrabold px-2 py-0.5 rounded-full bg-white border border-slate-900">
-                        {qz.questions?.length ?? 0} ข้อ
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t border-slate-900/15 text-xs">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleLaunchGameRoom(qz);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-kw-green text-white border border-slate-900 font-bold"
+                        key={qz.id}
+                        onClick={() => setSelectedQuiz(qz)}
+                        className={`p-3.5 rounded-2xl border-2 border-slate-900 cursor-pointer transition ${
+                          isSelected
+                            ? 'bg-kw-yellow shadow-block-sm'
+                            : 'bg-white hover:bg-amber-50/70'
+                        }`}
                       >
-                        <Play className="w-3 h-3 fill-white" /> เปิดห้องสอบ
-                      </button>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            if (!user) return;
-                            const copy = await duplicateQuiz(qz.id, user.id);
-                            setQuizzes((prev) => [copy, ...prev]);
-                          }}
-                          className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950"
-                        >
-                          <Copy className="w-3.5 h-3.5" /> สำเนา
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            if (!window.confirm(`ยืนยันลบชุดข้อสอบ "${qz.title}" ใช่หรือไม่? (ข้อมูลข้อสอบทั้งหมดในชุดนี้จะถูกลบ)`)) {
-                              return;
-                            }
-                            await deleteQuiz(qz.id);
-                            const next = quizzes.filter((item) => item.id !== qz.id);
-                            setQuizzes(next);
-                            if (selectedQuiz?.id === qz.id) setSelectedQuiz(next[0] ?? null);
-                          }}
-                          className="inline-flex items-center gap-1 font-bold text-red-600 hover:text-red-800"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" /> ลบ
-                        </button>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm text-slate-900 truncate">
+                              {qz.title}
+                            </div>
+                            <div className="text-[11px] font-semibold text-slate-600 truncate">
+                              {qz.subject || 'ทั่วไป'}
+                            </div>
+                          </div>
+                          <span className="shrink-0 text-xs font-extrabold px-2.5 py-0.5 rounded-full bg-white border border-slate-900">
+                            {qz.questions?.length ?? 0} ข้อ
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 pt-2 border-t border-slate-900/15 text-xs">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleLaunchGameRoom(qz);
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1 rounded-xl bg-kw-green text-white border border-slate-900 font-extrabold shadow-sm"
+                          >
+                            <Play className="w-3 h-3 fill-white" /> เปิดห้องสอบ
+                          </button>
+                          <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                if (!user) return;
+                                const copy = await duplicateQuiz(qz.id, user.id);
+                                setQuizzes((prev) => [copy, ...prev]);
+                              }}
+                              className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950"
+                            >
+                              <Copy className="w-3.5 h-3.5" /> สำเนา
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                if (
+                                  !window.confirm(
+                                    `ยืนยันลบชุดข้อสอบ "${qz.title}" ใช่หรือไม่? (ข้อมูลข้อสอบทั้งหมดในชุดนี้จะถูกลบ)`
+                                  )
+                                ) {
+                                  return;
+                                }
+                                await deleteQuiz(qz.id);
+                                const next = quizzes.filter((item) => item.id !== qz.id);
+                                setQuizzes(next);
+                                if (selectedQuiz?.id === qz.id) setSelectedQuiz(next[0] ?? null);
+                              }}
+                              className="inline-flex items-center gap-1 font-bold text-red-600 hover:text-red-800"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> ลบ
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </div>
-                ))}
+                    );
+                  })
+                )}
               </div>
             </div>
           </div>
 
-          {/* Right: Smart Paste Question Importer + Single Question Editor + Question List */}
-          <div className="lg:col-span-8 space-y-6">
+          {/* Right: Questions Immediately Visible + Clean Add-Question Toggles */}
+          <div className="lg:col-span-8 space-y-5">
             <>
-              <SmartPasteQuestionImporter
-                quizTitle={selectedQuiz?.title}
-                isLoggedIn={Boolean(user)}
-                onRequestTeacherLogin={() => {
-                  setShowTeacherAuthBox(true);
-                  document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
-                }}
-                onSaveBulkQuestions={async (drafts: ParsedDraftQuestion[]) => {
-                  if (!user) {
-                    const msg = 'กรุณาเข้าสู่ระบบบัญชีคุณครูด้านบนก่อนบันทึกโจทย์ลงฐานข้อมูล';
-                    setError(msg);
+              {/* Action Bar to Toggle Bulk Smart Paste or Single Question Form */}
+              <div className="card-game p-4 bg-white flex flex-wrap items-center justify-between gap-2.5">
+                <div className="text-xs sm:text-sm font-extrabold text-slate-800">
+                  {selectedQuiz
+                    ? `ชุดที่เลือก: "${selectedQuiz.title}" (${selectedQuiz.questions?.length ?? 0} ข้อ)`
+                    : 'เลือกชุดข้อสอบทางซ้าย หรือกดวางโจทย์ใหม่ได้ทันที'}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSmartPaste((v) => !v);
+                      setShowSingleEditor(false);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl border-2 border-slate-900 text-xs font-extrabold flex items-center gap-1.5 transition ${
+                      showSmartPaste || (selectedQuiz?.questions?.length ?? 0) === 0
+                        ? 'bg-kw-yellow text-slate-900'
+                        : 'bg-amber-50 hover:bg-kw-yellow text-slate-900'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-kw-orange" />
+                    <span>
+                      {showSmartPaste ? 'ซ่อนช่องวางโจทย์อัตโนมัติ' : '+ วางโจทย์หลายข้ออัตโนมัติ'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSingleEditor((v) => !v);
+                      setShowSmartPaste(false);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl border-2 border-slate-900 text-xs font-extrabold flex items-center gap-1.5 transition ${
+                      showSingleEditor
+                        ? 'bg-kw-blue text-white'
+                        : 'bg-sky-50 hover:bg-sky-100 text-slate-900'
+                    }`}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{showSingleEditor ? 'ซ่อนฟอร์มเพิ่มรายข้อ' : '+ เพิ่มทีละข้อ'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {(showSmartPaste || !selectedQuiz || (selectedQuiz.questions?.length ?? 0) === 0) && (
+                <SmartPasteQuestionImporter
+                  quizTitle={selectedQuiz?.title}
+                  isLoggedIn={Boolean(user)}
+                  onRequestTeacherLogin={() => {
                     setShowTeacherAuthBox(true);
                     document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
-                    throw new Error(msg);
-                  }
-                  setError(null);
-                  setSaveSuccess(null);
-                  let targetQuiz = selectedQuiz;
-                  if (!targetQuiz) {
-                    targetQuiz = await createQuiz(user.id, {
-                      title: quizTitle.trim() || `ชุดข้อสอบใหม่ (${new Date().toLocaleDateString('th-TH')})`,
-                      description: 'สร้างจากระบบวางโจทย์อัตโนมัติ',
-                      subject: quizSubject || 'ทั่วไป',
-                      game_mode: 'adventure_standard',
-                      classroom_id: null,
-                    });
-                  }
-                  const startOrder = Math.max(-1, ...(targetQuiz.questions ?? []).map((q) => q.sort_order)) + 1;
-                  for (let i = 0; i < drafts.length; i++) {
-                    const d = drafts[i];
-                    await saveQuestionWithChoices(targetQuiz.id, {
-                      question_type: d.image_url ? 'image_quiz' : d.question_type,
-                      prompt: d.prompt,
-                      image_url: d.image_url,
-                      explanation: d.explanation,
-                      time_limit_seconds: d.time_limit_seconds,
-                      base_points: d.base_points,
-                      speed_bonus_max: d.speed_bonus_max,
-                      sort_order: startOrder + i,
-                      choices: d.choices,
-                    });
-                  }
-                  const refreshed = await fetchTeacherQuizzes(user.id);
-                  setQuizzes(refreshed);
-                  setSelectedQuiz(refreshed.find((q) => q.id === targetQuiz!.id) ?? null);
-                  setSaveSuccess(`✅ บันทึกโจทย์ทั้ง ${drafts.length} ข้อลงฐานข้อมูลเรียบร้อยแล้ว!`);
-                  setTimeout(() => {
-                    document.getElementById('saved-questions-section')?.scrollIntoView({
-                      behavior: 'smooth',
-                      block: 'start',
-                    });
-                  }, 150);
-                }}
-              />
+                  }}
+                  onSaveBulkQuestions={async (drafts: ParsedDraftQuestion[]) => {
+                    if (!user) {
+                      const msg = 'กรุณาเข้าสู่ระบบบัญชีคุณครูด้านบนก่อนบันทึกโจทย์ลงฐานข้อมูล';
+                      setError(msg);
+                      setShowTeacherAuthBox(true);
+                      document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
+                      throw new Error(msg);
+                    }
+                    setError(null);
+                    setSaveSuccess(null);
+                    let targetQuiz = selectedQuiz;
+                    if (!targetQuiz) {
+                      targetQuiz = await createQuiz(user.id, {
+                        title: quizTitle.trim() || `ชุดข้อสอบใหม่ (${new Date().toLocaleDateString('th-TH')})`,
+                        description: 'สร้างจากระบบวางโจทย์อัตโนมัติ',
+                        subject: quizSubject || 'ทั่วไป',
+                        game_mode: 'adventure_standard',
+                        classroom_id: null,
+                      });
+                    }
+                    const startOrder = Math.max(-1, ...(targetQuiz.questions ?? []).map((q) => q.sort_order)) + 1;
+                    for (let i = 0; i < drafts.length; i++) {
+                      const d = drafts[i];
+                      await saveQuestionWithChoices(targetQuiz.id, {
+                        question_type: d.image_url ? 'image_quiz' : d.question_type,
+                        prompt: d.prompt,
+                        image_url: d.image_url,
+                        explanation: d.explanation,
+                        time_limit_seconds: d.time_limit_seconds,
+                        base_points: d.base_points,
+                        speed_bonus_max: d.speed_bonus_max,
+                        sort_order: startOrder + i,
+                        choices: d.choices,
+                      });
+                    }
+                    const refreshed = await fetchTeacherQuizzes(user.id);
+                    setQuizzes(refreshed);
+                    setSelectedQuiz(refreshed.find((q) => q.id === targetQuiz!.id) ?? null);
+                    setShowSmartPaste(false);
+                    setSaveSuccess(`✅ บันทึกโจทย์ทั้ง ${drafts.length} ข้อลงฐานข้อมูลเรียบร้อยแล้ว!`);
+                  }}
+                />
+              )}
 
               {/* Saved Questions List inside Selected Quiz (Prominent right below Smart Paste!) */}
               {selectedQuiz && (
@@ -1859,29 +1933,30 @@ export const TeacherDashboard: React.FC = () => {
                 </div>
               )}
 
+              {(showSingleEditor || Boolean(editingQuestionId)) && (
               <form id="single-question-editor" onSubmit={handleSaveQuestion} className="card-game p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-slate-200 pb-3">
                   <div>
                     <span className="text-xs font-bold text-kw-blue uppercase">
                       {selectedQuiz
-                        ? `กำลังจัดการชุดคำถาม: ${selectedQuiz.title}`
+                        ? `กำลังเพิ่มลงในชุด: ${selectedQuiz.title}`
                         : 'กรุณาสร้างชุดคำถามทางด้านซ้ายก่อนกดบันทึกข้อสอบ'}
                     </span>
                     <h3 className="font-game text-2xl font-bold">
-                      {editingQuestionId ? 'แก้ไขคำถาม' : '+ ฟอร์มใส่คำถามและตัวเลือกคำตอบ'}
+                      {editingQuestionId ? 'แก้ไขคำถาม' : '+ เพิ่มคำถามทีละข้อ'}
                     </h3>
                   </div>
 
-                  {selectedQuiz && (
-                    <button
-                      type="button"
-                      onClick={() => handleLaunchGameRoom(selectedQuiz)}
-                      className="btn-game-green text-xs py-2 px-4 flex items-center gap-1.5"
-                    >
-                      <Play className="w-4 h-4 fill-white" />
-                      <span>เปิดห้องแข่งชุดนี้เลย!</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSingleEditor(false);
+                      setEditingQuestionId(undefined);
+                    }}
+                    className="px-3 py-1.5 rounded-xl border-2 border-slate-900 bg-slate-100 hover:bg-slate-200 text-xs font-bold flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" /> ปิดฟอร์ม
+                  </button>
                 </div>
 
                   {/* Question Type Selector */}
@@ -2136,6 +2211,7 @@ export const TeacherDashboard: React.FC = () => {
                     </button>
                   </div>
                 </form>
+              )}
               </>
           </div>
         </div>
@@ -2158,7 +2234,7 @@ export const TeacherDashboard: React.FC = () => {
               </div>
               <p className="text-xs text-slate-700">
                 {cloudVaultReady
-                  ? 'นักเรียนสามารถเข้าจากเครื่องไหนก็ได้ แค่พิมพ์ชื่อจริง + เลข 3 ตัวหลังเดิม ตัวละคร เหรียญ และของแต่งจะโหลดจาก Cloud ทันที!'
+                  ? 'นักเรียนเข้าจากเครื่องไหนก็ได้ แค่พิมพ์เลขรหัส 3 ตัวหลังเดิม ตัวละคร เหรียญ และของแต่งจะโหลดจาก Cloud ทันที!'
                   : 'คุณครูดูประวัติการเข้าสอบทุกด่านของเด็กได้ทันทีด้านล่าง — และหากรัน SQL 004 ใน Supabase 1 ครั้ง เด็กจะย้ายเครื่องแล้วดึงตัวละคร+เหรียญสะสมเดิมกลับมาได้จากทุกเครื่องครับ'}
               </p>
             </div>
@@ -2201,7 +2277,7 @@ export const TeacherDashboard: React.FC = () => {
                   👨‍🎓 ทะเบียนนักเรียน &amp; ประวัติการเข้าสอบ/เล่นทุกด่าน ({studentDirectory.length} คน)
                 </h2>
                 <p className="text-xs font-bold text-slate-600">
-                  ค้นหาด้วยชื่อจริงหรือเลข 3 ตัวหลัง แล้วคลิกที่ชื่อนักเรียนเพื่อดูประวัติทุกด่านที่เคยเข้าเล่นหรือสอบ
+                  ค้นหาด้วยรหัสนักเรียน 3 ตัวหลัง (หรือชื่อเดิม) แล้วคลิกเพื่อดูประวัติทุกด่านที่เคยเข้าเล่นหรือสอบ
                 </p>
               </div>
               <div className="flex items-center gap-2 w-full sm:w-auto">
@@ -2211,7 +2287,7 @@ export const TeacherDashboard: React.FC = () => {
                     type="text"
                     value={studentSearchQuery}
                     onChange={(e) => setStudentSearchQuery(e.target.value)}
-                    placeholder="ค้นหาชื่อจริง หรือเลข 3 ตัวหลัง..."
+                    placeholder="ค้นหาเลขรหัส 3 ตัวหลัง เช่น 045..."
                     className="w-full rounded-xl border-2 border-slate-900 pl-9 pr-3 py-2 text-xs font-bold bg-white"
                   />
                 </div>

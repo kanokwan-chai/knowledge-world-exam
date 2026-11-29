@@ -22,9 +22,15 @@ const VAULT_STORAGE_PREFIX = 'kw_student_vault_v1::';
 const ACTIVE_KEY_STORAGE = 'kw_active_student_identity_v1';
 
 export function normalizeStudentIdentityKey(rawNameOrFormatted: string, last3Digits?: string): string {
-  const cleaned = rawNameOrFormatted.trim().replace(/\s+/g, ' ');
+  const cleaned = (rawNameOrFormatted || '').trim().replace(/\s+/g, ' ');
   if (last3Digits && /^\d{3}$/.test(last3Digits.trim())) {
-    return `${cleaned.toLowerCase()}#${last3Digits.trim()}`;
+    const base = cleaned || 'รหัส';
+    return `${base.toLowerCase()}#${last3Digits.trim()}`;
+  }
+  // Parse "รหัส #045"
+  const codeOnlyMatch = cleaned.match(/^รหัส\s*#(\d{3})$/);
+  if (codeOnlyMatch) {
+    return `รหัส#${codeOnlyMatch[1]}`;
   }
   // Parse formatted identity like "สมชาย ใจดี (#045)"
   const match = cleaned.match(/^(.+?)\s*\(#(\d{3})\)$/);
@@ -35,11 +41,16 @@ export function normalizeStudentIdentityKey(rawNameOrFormatted: string, last3Dig
 }
 
 export function parseFormattedIdentity(formatted: string): { realName: string; last3Digits: string } {
-  const match = formatted.trim().match(/^(.+?)\s*\(#(\d{3})\)$/);
+  const cleaned = (formatted || '').trim();
+  const codeOnlyMatch = cleaned.match(/^รหัส\s*#(\d{3})$/);
+  if (codeOnlyMatch) {
+    return { realName: 'รหัส', last3Digits: codeOnlyMatch[1] };
+  }
+  const match = cleaned.match(/^(.+?)\s*\(#(\d{3})\)$/);
   if (match) {
     return { realName: match[1].trim(), last3Digits: match[2] };
   }
-  return { realName: formatted.trim(), last3Digits: '000' };
+  return { realName: cleaned || 'รหัส', last3Digits: '000' };
 }
 
 export function calculateLevelFromExp(totalExp: number): number {
@@ -206,11 +217,18 @@ export function ensureStudentVaultProfile(
     return existing;
   }
 
+  const cleanRealName = realName.trim() || 'รหัส';
+  const cleanDigits = last3Digits.trim();
+  const displayLabel =
+    cleanRealName === 'รหัส'
+      ? `รหัส #${cleanDigits}`
+      : `${cleanRealName} (#${cleanDigits})`;
+
   const created: StudentVaultProfile = {
     identityKey: key,
-    displayIdentity: `${realName.trim()} (#${last3Digits.trim()})`,
-    realName: realName.trim(),
-    last3Digits: last3Digits.trim(),
+    displayIdentity: displayLabel,
+    realName: cleanRealName,
+    last3Digits: cleanDigits,
     avatarConfig: fallbackAvatar,
     walletCoins: 100, // Small welcome bonus so new students feel excited to save & buy
     totalAccumulatedExp: 0,

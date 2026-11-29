@@ -37,7 +37,7 @@ import {
   ScoreRecord,
 } from '../types/database';
 import { soundEngine } from '../lib/soundEngine';
-import { formatStudentExamIdentity } from '../lib/securityGuard';
+import { formatStudentThreeDigitIdentity } from '../lib/securityGuard';
 import {
   ensureStudentVaultProfile,
   fetchStudentVaultFromCloud,
@@ -79,7 +79,6 @@ export const StudentDashboard: React.FC = () => {
   const [vaultProfile, setVaultProfile] = useState<StudentVaultProfile | null>(() =>
     getActiveStudentVaultProfile()
   );
-  const [idNameInput, setIdNameInput] = useState(() => getActiveStudentVaultProfile()?.realName || '');
   const [idLast3Input, setIdLast3Input] = useState(
     () => getActiveStudentVaultProfile()?.last3Digits || ''
   );
@@ -90,27 +89,26 @@ export const StudentDashboard: React.FC = () => {
   const handleLoadOrSwitchStudentVault = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    const check = formatStudentExamIdentity(idNameInput, idLast3Input);
+    const check = formatStudentThreeDigitIdentity(idLast3Input);
     if (!check.valid) {
       soundEngine.playWrongSound();
-      setError(check.error || 'กรุณากรอกชื่อจริงและเลข 3 ตัวหลังรหัสนักเรียน');
+      setError(check.error || 'กรุณากรอกเลข 3 ตัวหลังรหัสนักเรียน');
       return;
     }
     setBusy(true);
     try {
       const fromCloud = await fetchStudentVaultFromCloud(
-        idNameInput.trim(),
-        idLast3Input.trim()
+        check.vaultRealName,
+        check.digits
       ).catch(() => null);
       const loaded =
         fromCloud ||
-        ensureStudentVaultProfile(idNameInput.trim(), idLast3Input.trim(), avatarConfig);
+        ensureStudentVaultProfile(check.vaultRealName, check.digits, avatarConfig);
       setVaultProfile(loaded);
       setCustomAvatarName(loaded.displayIdentity);
       setLocalAvatarConfig(loaded.avatarConfig, loaded.displayIdentity);
       try {
-        window.localStorage.setItem('kw_student_real_name', idNameInput.trim());
-        window.localStorage.setItem('kw_student_id_last3', idLast3Input.trim());
+        window.localStorage.setItem('kw_student_id_last3', check.digits);
       } catch {
         // ignore
       }
@@ -352,35 +350,27 @@ export const StudentDashboard: React.FC = () => {
               </button>
             </div>
 
-            {/* Student Identity Recall Bar (Remember Character + Coins by Real Name + Last 3 Digits) */}
+            {/* Student Identity Recall Bar (3-Digit Student ID Only) */}
             {!user && (
               <form
                 onSubmit={handleLoadOrSwitchStudentVault}
                 className="p-3 rounded-2xl bg-amber-100/90 border-2 border-slate-900 flex flex-wrap items-center gap-2"
               >
                 <span className="text-xs font-extrabold text-slate-900 shrink-0">
-                  🪪 จำตัวละคร &amp; เหรียญสะสม:
+                  🪪 โหลดตัวละคร &amp; เหรียญสะสมด้วยรหัส 3 ตัวหลัง:
                 </span>
-                <input
-                  type="text"
-                  value={idNameInput}
-                  onChange={(e) => setIdNameInput(e.target.value)}
-                  placeholder="ชื่อ-นามสกุลจริง"
-                  className="flex-1 min-w-[140px] rounded-xl border-2 border-slate-900 px-3 py-1.5 text-xs font-bold bg-white"
-                  required
-                />
                 <input
                   type="text"
                   inputMode="numeric"
                   maxLength={3}
                   value={idLast3Input}
                   onChange={(e) => setIdLast3Input(e.target.value.replace(/\D/g, '').slice(0, 3))}
-                  placeholder="เลข 3 ตัวหลัง"
-                  className="w-28 rounded-xl border-2 border-slate-900 px-2.5 py-1.5 text-xs font-extrabold text-center bg-white"
+                  placeholder="เช่น 045"
+                  className="w-32 rounded-xl border-2 border-slate-900 px-3 py-1.5 text-sm font-extrabold text-center bg-white"
                   required
                 />
-                <button type="submit" className="btn-game-blue text-xs py-1.5 px-3.5 shrink-0">
-                  โหลดตัวละครเดิม
+                <button type="submit" disabled={busy} className="btn-game-blue text-xs py-1.5 px-4 shrink-0">
+                  โหลดข้อมูลของฉัน
                 </button>
               </form>
             )}

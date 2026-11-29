@@ -309,8 +309,33 @@ export function buildShuffledQuestionOrder(totalQuestions: number, seedString: s
 }
 
 /**
- * 9. Student Exam Identity Formatter (Real Name + Last 3 Digits of Student ID)
+ * 9. Student Exam Identity Formatter (3-Digit ID Only OR Real Name + Last 3 Digits)
  */
+export function formatStudentThreeDigitIdentity(last3Digits: string): {
+  valid: boolean;
+  digits: string;
+  formatted: string;
+  vaultRealName: string;
+  error?: string;
+} {
+  const digits = (last3Digits || '').replace(/\D/g, '');
+  if (!/^[0-9]{3}$/.test(digits)) {
+    return {
+      valid: false,
+      digits,
+      formatted: '',
+      vaultRealName: 'รหัส',
+      error: 'กรุณากรอกเลข 3 ตัวหลังของรหัสนักเรียนให้ครบ 3 หลัก (เช่น 045)',
+    };
+  }
+  return {
+    valid: true,
+    digits,
+    formatted: `รหัส #${digits}`,
+    vaultRealName: 'รหัส',
+  };
+}
+
 export function formatStudentExamIdentity(
   realName: string,
   last3Digits: string
