@@ -50,6 +50,92 @@ export async function fetchUserProfile(userId: string): Promise<Profile | null> 
   return data;
 }
 
+export const PRIMARY_TEACHER_EMAIL = 'kanokwanmail2547@gmail.com';
+let cachedDefaultTeacherId: string | null = null;
+
+export async function resolveDefaultTeacherId(): Promise<string | null> {
+  if (cachedDefaultTeacherId) return cachedDefaultTeacherId;
+
+  const { data: sessionData } = await supabase.auth.getSession();
+  if (sessionData.session?.user?.id) {
+    cachedDefaultTeacherId = sessionData.session.user.id;
+    return cachedDefaultTeacherId;
+  }
+
+  // Prefer the teacher profile that owns saved quizzes, else primary email, else latest teacher
+  const { data: quizOwner } = await supabase
+    .from('quizzes')
+    .select('teacher_id')
+    .limit(1)
+    .maybeSingle();
+
+  if (quizOwner?.teacher_id) {
+    cachedDefaultTeacherId = quizOwner.teacher_id;
+    return cachedDefaultTeacherId;
+  }
+
+  const teachers = await fetchRegisteredTeacherAccounts();
+  const preferred =
+    teachers.find((t) => t.email.toLowerCase() === PRIMARY_TEACHER_EMAIL) || teachers[0];
+  if (preferred?.id) {
+    cachedDefaultTeacherId = preferred.id;
+    return cachedDefaultTeacherId;
+  }
+
+  return null;
+}
+
+/**
+ * Establishes an authenticated Supabase teacher session silently in the background
+ * using ONLY the Teacher Gate Passcode (no inner email login UI required!).
+ */
+export async function ensureSilentTeacherSession(passcode?: string): Promise<{
+  connected: boolean;
+  userId: string | null;
+}> {
+  const { data: existing } = await supabase.auth.getSession();
+  if (existing.session?.user?.id) {
+    cachedDefaultTeacherId = existing.session.user.id;
+    return { connected: true, userId: existing.session.user.id };
+  }
+
+  const candidateCodes = Array.from(
+    new Set(
+      [
+        passcode?.trim(),
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('kw_custom_teacher_code')?.trim()
+          : undefined,
+        '123456789',
+      ].filter((c): c is string => Boolean(c && c.length >= 6))
+    )
+  );
+
+  const teachers = await fetchRegisteredTeacherAccounts().catch(() => []);
+  const candidateEmails = Array.from(
+    new Set([
+      PRIMARY_TEACHER_EMAIL,
+      ...teachers.map((t) => t.email.trim().toLowerCase()),
+    ])
+  );
+
+  for (const email of candidateEmails) {
+    for (const code of candidateCodes) {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email,
+        password: code,
+      });
+      if (!error && data.user?.id) {
+        cachedDefaultTeacherId = data.user.id;
+        return { connected: true, userId: data.user.id };
+      }
+    }
+  }
+
+  const fallbackId = await resolveDefaultTeacherId().catch(() => null);
+  return { connected: false, userId: fallbackId };
+}
+
 export async function fetchRegisteredTeacherAccounts(): Promise<
   Array<{ id: string; email: string; display_name: string }>
 > {

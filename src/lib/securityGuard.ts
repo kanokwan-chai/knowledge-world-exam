@@ -195,6 +195,17 @@ export function isTeacherGateUnlocked(): boolean {
   return window.sessionStorage.getItem(TEACHER_GATE_UNLOCKED_KEY) === 'true';
 }
 
+export function markTeacherGateUnlocked(syncedCode?: string): void {
+  clearFailedSecurityAttempts();
+  if (typeof window !== 'undefined') {
+    if (syncedCode && syncedCode.trim().length >= 4) {
+      window.localStorage.setItem('kw_custom_teacher_code', syncedCode.trim());
+    }
+    window.sessionStorage.setItem(TEACHER_GATE_UNLOCKED_KEY, 'true');
+    window.dispatchEvent(new Event('kw-teacher-gate-changed'));
+  }
+}
+
 export function verifyTeacherAccessCode(inputCode: string): {
   unlocked: boolean;
   error?: string;

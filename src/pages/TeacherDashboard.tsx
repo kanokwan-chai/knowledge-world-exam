@@ -34,10 +34,12 @@ import {
 } from 'lucide-react';
 import { AvatarRenderer } from '../components/avatar/AvatarRenderer';
 import studentCloudSql from '../../supabase/migrations/004_student_cloud_vault.sql?raw';
+import passcodeOnlySql from '../../supabase/migrations/005_passcode_only_teacher.sql?raw';
 import { useAuth } from '../context/AuthContext';
 import {
   isTeacherGateUnlocked,
   verifyTeacherAccessCode,
+  markTeacherGateUnlocked,
   lockTeacherGate,
   getCurrentTeacherAccessCode,
   setCustomTeacherAccessCode,
@@ -49,7 +51,6 @@ import {
   supabase,
   verifySupabaseConnectionHealth,
   SUPABASE_GRANT_FIX_SQL,
-  SUPABASE_TEACHER_AUTH_FIX_SQL,
   getSupabaseProjectRef,
 } from '../lib/supabase';
 import { RealtimeExamAndBattleArena } from '../components/battle/RealtimeExamAndBattleArena';
@@ -82,11 +83,11 @@ import {
   deleteQuiz,
   deleteStudentFromDirectory,
   duplicateQuiz,
+  ensureSilentTeacherSession,
   exportDetailedRoomReportCSV,
   exportDetailedRoomReportExcel,
   exportScoresToCSV,
   fetchClassroomStudents,
-  fetchRegisteredTeacherAccounts,
   fetchRoomDetailedReport,
   fetchRoomScoreReport,
   fetchTeacherClassrooms,
@@ -95,6 +96,7 @@ import {
   fetchTeacherQuizzes,
   fetchTeacherStudentDirectory,
   removeStudentFromClassroom,
+  resolveDefaultTeacherId,
   saveQuestionWithChoices,
   setQuestionCorrectChoice,
   swapQuestionSortOrder,
@@ -117,31 +119,18 @@ import {
 
 export const TeacherDashboard: React.FC = () => {
   const navigate = useNavigate();
-  const { user, profile, isSupabaseConfigured, signIn, signUp } = useAuth();
+  const { user, profile } = useAuth();
 
-  // Teacher Auth Form State (inside Teacher Portal)
-  const [teacherAuthMode, setTeacherAuthMode] = useState<'signin' | 'signup'>('signin');
-  const [teacherEmail, setTeacherEmail] = useState(() => {
-    try {
-      return window.localStorage.getItem('kw_last_teacher_email') || '';
-    } catch {
-      return '';
-    }
-  });
-  const [teacherPassword, setTeacherPassword] = useState('');
-  const [teacherDisplayName, setTeacherDisplayName] = useState('');
-  const [showTeacherAuthBox, setShowTeacherAuthBox] = useState(true);
-  const [authBoxError, setAuthBoxError] = useState<string | null>(null);
+  // Single-Passcode Teacher State (NO inner email login box!)
+  const [defaultTeacherId, setDefaultTeacherId] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
-  const [registeredTeachers, setRegisteredTeachers] = useState<
-    Array<{ id: string; email: string; display_name: string }>
-  >([]);
-  const [resetEmailNotice, setResetEmailNotice] = useState<string | null>(null);
-  const [recoveryMode, setRecoveryMode] = useState<boolean>(false);
-  const [recoveryNewPassword, setRecoveryNewPassword] = useState<string>('');
+  const [copiedPasscodeSql, setCopiedPasscodeSql] = useState<boolean>(false);
+  const [unlockingGate, setUnlockingGate] = useState<boolean>(false);
   const [showCreateQuizForm, setShowCreateQuizForm] = useState<boolean>(false);
   const [showSmartPaste, setShowSmartPaste] = useState<boolean>(false);
   const [showSingleEditor, setShowSingleEditor] = useState<boolean>(false);
+
+  const activeTeacherId = user?.id || defaultTeacherId;
 
   // Teacher Master Security Passcode Gate State
   const [gateUnlocked, setGateUnlocked] = useState<boolean>(() => isTeacherGateUnlocked());
@@ -203,21 +192,14 @@ export const TeacherDashboard: React.FC = () => {
   useEffect(() => {
     setDemoDataEnabled(false);
     verifySupabaseConnectionHealth().then(setDbHealth).catch(() => null);
-    fetchRegisteredTeacherAccounts()
-      .then((list) => {
-        setRegisteredTeachers(list);
-        setTeacherEmail((prev) => prev || list[0]?.email || '');
-      })
-      .catch(() => null);
-
-    if (window.location.hash.includes('type=recovery')) {
-      setRecoveryMode(true);
+    resolveDefaultTeacherId().then(setDefaultTeacherId).catch(() => null);
+    if (isTeacherGateUnlocked()) {
+      ensureSilentTeacherSession()
+        .then((res) => {
+          if (res.userId) setDefaultTeacherId(res.userId);
+        })
+        .catch(() => null);
     }
-    const { data: authSub } = supabase.auth.onAuthStateChange((event) => {
-      if (event === 'PASSWORD_RECOVERY') {
-        setRecoveryMode(true);
-      }
-    });
 
     const syncGate = () => {
       const unlocked = isTeacherGateUnlocked();
@@ -230,7 +212,6 @@ export const TeacherDashboard: React.FC = () => {
     window.addEventListener('kw-teacher-gate-changed', syncGate);
     return () => {
       window.removeEventListener('kw-teacher-gate-changed', syncGate);
-      authSub.subscription.unsubscribe();
     };
   }, []);
 
@@ -283,19 +264,22 @@ export const TeacherDashboard: React.FC = () => {
   const [renameQuizDescDraft, setRenameQuizDescDraft] = useState('');
 
   const loadDashboardData = useCallback(async () => {
-    if (!user?.id) {
-      setLoading(false);
-      return;
-    }
     setLoading(true);
     setError(null);
     try {
+      const resolvedId = user?.id || (await resolveDefaultTeacherId());
+      if (resolvedId) setDefaultTeacherId(resolvedId);
+      if (!resolvedId) {
+        setLoading(false);
+        return;
+      }
+
       const [cls, qzs, hist, rooms, dir] = await Promise.all([
-        fetchTeacherClassrooms(user.id),
-        fetchTeacherQuizzes(user.id),
-        fetchTeacherGameHistory(user.id),
-        fetchTeacherExamRooms(user.id).catch(() => []),
-        fetchTeacherStudentDirectory(user.id).catch(() => ({
+        fetchTeacherClassrooms(resolvedId),
+        fetchTeacherQuizzes(resolvedId),
+        fetchTeacherGameHistory(resolvedId),
+        fetchTeacherExamRooms(resolvedId).catch(() => []),
+        fetchTeacherStudentDirectory(resolvedId).catch(() => ({
           students: [],
           cloudTableReady: false,
         })),
@@ -334,15 +318,16 @@ export const TeacherDashboard: React.FC = () => {
 
   const handleCreateClassroom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) {
-      setError('กรุณาเชื่อมต่อ Supabase และเข้าสู่ระบบบัญชีคุณครูก่อนสร้างห้องเรียน');
+    const tid = activeTeacherId || (await ensureSilentTeacherSession()).userId;
+    if (!tid) {
+      setError('กรุณาเชื่อมต่อฐานข้อมูลก่อนสร้างห้องเรียน');
       return;
     }
     if (!className.trim()) return;
     setActionLoading(true);
     setError(null);
     try {
-      const created = await createClassroom(user.id, className, gradeLevel, classDesc);
+      const created = await createClassroom(tid, className, gradeLevel, classDesc);
       setClassrooms((prev) => [created, ...prev]);
       setSelectedClassroomId(created.id);
       setClassName('');
@@ -373,18 +358,15 @@ export const TeacherDashboard: React.FC = () => {
 
   const handleCreateQuiz = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) {
-      setError('กรุณาเชื่อมต่อ Supabase และเข้าสู่ระบบบัญชีคุณครูก่อนสร้างชุดคำถาม');
-      setShowTeacherAuthBox(true);
-      document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
-      return;
-    }
     if (!quizTitle.trim()) return;
     setActionLoading(true);
     setError(null);
     setSaveSuccess(null);
     try {
-      const created = await createQuiz(user.id, {
+      const silent = await ensureSilentTeacherSession();
+      const tid = user?.id || silent.userId || activeTeacherId;
+      if (!tid) throw new Error('ไม่พบข้อมูลผู้สอนในระบบ');
+      const created = await createQuiz(tid, {
         title: quizTitle,
         description: quizDesc,
         subject: quizSubject,
@@ -428,20 +410,18 @@ export const TeacherDashboard: React.FC = () => {
 
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) {
-      setError('กรุณาเข้าสู่ระบบบัญชีคุณครูก่อนบันทึกคำถามลงฐานข้อมูล');
-      setShowTeacherAuthBox(true);
-      document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
-      return;
-    }
     setActionLoading(true);
     setError(null);
     setSaveSuccess(null);
 
     try {
+      const silent = await ensureSilentTeacherSession();
+      const tid = user?.id || silent.userId || activeTeacherId;
+      if (!tid) throw new Error('ไม่พบข้อมูลผู้สอนในระบบ');
+
       let targetQuiz = selectedQuiz;
       if (!targetQuiz) {
-        targetQuiz = await createQuiz(user.id, {
+        targetQuiz = await createQuiz(tid, {
           title: quizTitle.trim() || `ชุดข้อสอบใหม่ (${new Date().toLocaleDateString('th-TH')})`,
           description: quizDesc.trim() || 'ชุดข้อสอบ Knowledge World',
           subject: quizSubject || 'ทั่วไป',
@@ -468,7 +448,7 @@ export const TeacherDashboard: React.FC = () => {
         choices: qChoices,
       });
 
-      const refreshed = await fetchTeacherQuizzes(user.id);
+      const refreshed = await fetchTeacherQuizzes(tid);
       setQuizzes(refreshed);
       const updatedQuiz = refreshed.find((q) => q.id === targetQuiz!.id) ?? null;
       setSelectedQuiz(updatedQuiz);
@@ -495,7 +475,7 @@ export const TeacherDashboard: React.FC = () => {
     choiceLabel: string,
     questionIndex: number
   ) => {
-    if (!user || !selectedQuiz) return;
+    if (!selectedQuiz) return;
     if (question.question_type === 'text_quiz') return;
     const targetChoice = (question.answer_choices ?? []).find((c) => c.id === choiceId);
     if (!targetChoice || targetChoice.is_correct) return;
@@ -528,6 +508,7 @@ export const TeacherDashboard: React.FC = () => {
     setError(null);
 
     try {
+      await ensureSilentTeacherSession();
       await setQuestionCorrectChoice(question.id, choiceId);
       soundEngine.playCoinSound();
       setSaveSuccess(`✅ เปลี่ยนเฉลยข้อที่ ${questionIndex + 1} เป็นตัวเลือก ${choiceLabel} เรียบร้อยแล้ว!`);
@@ -543,13 +524,16 @@ export const TeacherDashboard: React.FC = () => {
   };
 
   const handleSaveInlineQuestion = async (payload: InlineQuestionSavePayload) => {
-    if (!user || !selectedQuiz) return;
+    if (!selectedQuiz) return;
     setActionLoading(true);
     setError(null);
     setSaveSuccess(null);
     try {
+      const silent = await ensureSilentTeacherSession();
+      const tid = user?.id || silent.userId || activeTeacherId;
+      if (!tid) throw new Error('ไม่พบข้อมูลผู้สอนในระบบ');
       await saveQuestionWithChoices(selectedQuiz.id, payload);
-      const refreshed = await fetchTeacherQuizzes(user.id);
+      const refreshed = await fetchTeacherQuizzes(tid);
       setQuizzes(refreshed);
       setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
       setInlineEditingQuestionId(null);
@@ -564,7 +548,7 @@ export const TeacherDashboard: React.FC = () => {
   };
 
   const handleReorderQuestion = async (question: Question, direction: 'up' | 'down') => {
-    if (!selectedQuiz || !user) return;
+    if (!selectedQuiz) return;
     const list = [...(selectedQuiz.questions ?? [])].sort((a, b) => a.sort_order - b.sort_order);
     const idx = list.findIndex((q) => q.id === question.id);
     const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
@@ -574,11 +558,14 @@ export const TeacherDashboard: React.FC = () => {
     setActionLoading(true);
     setError(null);
     try {
+      const silent = await ensureSilentTeacherSession();
+      const tid = user?.id || silent.userId || activeTeacherId;
       await swapQuestionSortOrder(question.id, question.sort_order, target.id, target.sort_order);
-
-      const refreshed = await fetchTeacherQuizzes(user.id);
-      setQuizzes(refreshed);
-      setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
+      if (tid) {
+        const refreshed = await fetchTeacherQuizzes(tid);
+        setQuizzes(refreshed);
+        setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'จัดเรียงลำดับไม่สำเร็จ');
     } finally {
@@ -678,8 +665,8 @@ export const TeacherDashboard: React.FC = () => {
     e.preventDefault();
     setError(null);
     const trimmed = newCustomCode.trim();
-    if (trimmed.length < 4) {
-      setError('รหัสผ่านคุณครูต้องยาวอย่างน้อย 4 ตัวอักษร');
+    if (trimmed.length < 6) {
+      setError('รหัสผ่านคุณครูต้องยาวอย่างน้อย 6 ตัวอักษร');
       return;
     }
     if (confirmCustomCode && trimmed !== confirmCustomCode.trim()) {
@@ -689,9 +676,13 @@ export const TeacherDashboard: React.FC = () => {
     }
     try {
       setCustomTeacherAccessCode(trimmed);
-      if (user) {
+      await ensureSilentTeacherSession().catch(() => null);
+      const { error: rpcErr } = await supabase.rpc('sync_teacher_gate_password', {
+        p_new_code: trimmed,
+      });
+      if (rpcErr) {
         await supabase.auth
-          .updateUser({ data: { teacher_vault_code: trimmed } })
+          .updateUser({ password: trimmed, data: { teacher_vault_code: trimmed } })
           .catch(() => null);
       }
       soundEngine.playCoinSound();
@@ -711,18 +702,37 @@ export const TeacherDashboard: React.FC = () => {
     return <Navigate to="/student" replace />;
   }
 
-  // Layer 1 Security Gate: Always require Teacher Master Passcode once per browser session
+  // ONLY Login Screen: Front Teacher Passcode Gate (NO inner email login!)
   if (!gateUnlocked) {
-    const handleUnlockGate = (e: React.FormEvent) => {
+    const handleUnlockGate = async (e: React.FormEvent) => {
       e.preventDefault();
       setGateError(null);
-      const res = verifyTeacherAccessCode(gatePasscode);
-      if (res.unlocked) {
-        soundEngine.playPowerUpSound();
-        setGateUnlocked(true);
-      } else {
+      setUnlockingGate(true);
+      try {
+        const res = verifyTeacherAccessCode(gatePasscode);
+        if (res.unlocked) {
+          await ensureSilentTeacherSession(gatePasscode).catch(() => null);
+          soundEngine.playPowerUpSound();
+          setGateUnlocked(true);
+          return;
+        }
+
+        // Also accept if passcode matches updated Supabase teacher passcode from another device
+        const silent = await ensureSilentTeacherSession(gatePasscode).catch(() => ({
+          connected: false,
+          userId: null,
+        }));
+        if (silent.connected) {
+          markTeacherGateUnlocked(gatePasscode);
+          soundEngine.playPowerUpSound();
+          setGateUnlocked(true);
+          return;
+        }
+
         soundEngine.playWrongSound();
         setGateError(res.error || 'รหัสผ่านไม่ถูกต้อง');
+      } finally {
+        setUnlockingGate(false);
       }
     };
 
@@ -774,8 +784,12 @@ export const TeacherDashboard: React.FC = () => {
               </div>
             )}
 
-            <button type="submit" className="btn-game-green w-full py-3.5 text-base">
-              เข้าสู่ระบบคุณครู
+            <button
+              type="submit"
+              disabled={unlockingGate}
+              className="btn-game-green w-full py-3.5 text-base"
+            >
+              {unlockingGate ? 'กำลังเข้าสู่ระบบ...' : 'เข้าสู่ระบบคุณครู'}
             </button>
           </form>
 
@@ -790,86 +804,6 @@ export const TeacherDashboard: React.FC = () => {
       </div>
     );
   }
-
-  const handleTeacherAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setActionLoading(true);
-    setError(null);
-    setAuthBoxError(null);
-    setResetEmailNotice(null);
-    try {
-      if (teacherAuthMode === 'signin') {
-        await signIn(teacherEmail, teacherPassword);
-      } else {
-        await signUp(teacherEmail, teacherPassword, teacherDisplayName || 'คุณครู Knowledge World', 'teacher');
-      }
-      try {
-        window.localStorage.setItem('kw_last_teacher_email', teacherEmail.trim());
-      } catch {
-        // ignore
-      }
-      soundEngine.playPowerUpSound();
-      setShowTeacherAuthBox(false);
-    } catch (err) {
-      soundEngine.playWrongSound();
-      const msg = err instanceof Error ? err.message : 'เข้าสู่ระบบครูไม่สำเร็จ';
-      setAuthBoxError(msg);
-      setError(msg);
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleSendPasswordReset = async () => {
-    const cleanEmail = teacherEmail.trim();
-    if (!cleanEmail) {
-      setAuthBoxError('กรุณาเลือกหรือกรอกอีเมลคุณครูก่อนกดส่งลิงก์รีเซ็ตรหัสผ่าน');
-      return;
-    }
-    setActionLoading(true);
-    setAuthBoxError(null);
-    setResetEmailNotice(null);
-    try {
-      const { error: rstErr } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: `${window.location.origin}/teacher`,
-      });
-      if (rstErr) throw new Error(rstErr.message);
-      soundEngine.playCoinSound();
-      setResetEmailNotice(
-        `📧 ส่งลิงก์ตั้งรหัสผ่านใหม่ไปที่ ${cleanEmail} แล้ว! กรุณาเช็คกล่องจดหมาย (หรือ Junk/Spam)`
-      );
-    } catch (err) {
-      setAuthBoxError(
-        err instanceof Error ? err.message : 'ไม่สามารถส่งลิงก์รีเซ็ตรหัสผ่านได้'
-      );
-    } finally {
-      setActionLoading(false);
-    }
-  };
-
-  const handleSaveRecoveryPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (recoveryNewPassword.trim().length < 6) {
-      setError('รหัสผ่านใหม่ต้องยาวอย่างน้อย 6 ตัวอักษร');
-      return;
-    }
-    setActionLoading(true);
-    setError(null);
-    try {
-      const { error: updErr } = await supabase.auth.updateUser({
-        password: recoveryNewPassword.trim(),
-      });
-      if (updErr) throw new Error(updErr.message);
-      soundEngine.playPowerUpSound();
-      setRecoveryMode(false);
-      setRecoveryNewPassword('');
-      setSaveSuccess('✅ เปลี่ยนรหัสผ่านใหม่เรียบร้อยแล้ว!');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'ตั้งรหัสผ่านใหม่ไม่สำเร็จ');
-    } finally {
-      setActionLoading(false);
-    }
-  };
 
   const avgOverallScore =
     history.length > 0
@@ -918,223 +852,41 @@ export const TeacherDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Password Recovery Setter (Shown after clicking reset link from email) */}
-      {recoveryMode && (
-        <form
-          onSubmit={handleSaveRecoveryPassword}
-          className="card-game p-5 bg-emerald-50 border-4 border-emerald-700 flex flex-wrap items-end justify-between gap-3"
-        >
-          <div className="flex-1 min-w-[240px]">
-            <label className="block text-sm font-extrabold text-emerald-950 mb-1">
-              🔑 ตั้งรหัสผ่านใหม่สำหรับบัญชีคุณครู ({user?.email || teacherEmail})
-            </label>
-            <input
-              type="password"
-              minLength={6}
-              value={recoveryNewPassword}
-              onChange={(e) => setRecoveryNewPassword(e.target.value)}
-              placeholder="กรอกรหัสผ่านใหม่อย่างน้อย 6 ตัวอักษร"
-              className="w-full rounded-xl border-2 border-slate-900 px-3.5 py-2 text-sm font-bold bg-white"
-              required
-            />
+      {/* One-Time Passcode Sync Banner (Disappears forever once SQL 005 is run once in Supabase!) */}
+      {!loading && !user && (
+        <div className="card-game p-4 bg-amber-50 border-3 border-amber-600 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm font-bold text-slate-900">
+            ⚡ <strong>เชื่อมต่อรหัสผ่านหน้าแรกครั้งเดียวจบ (ไม่ต้องใช้อีเมลอีกต่อไป):</strong> กดปุ่มคัดลอกคำสั่งไปวางกด <strong>Run</strong> ใน Supabase 1 ครั้ง
           </div>
-          <div className="flex items-center gap-2">
-            <button type="submit" disabled={actionLoading} className="btn-game-green text-xs py-2.5 px-5">
-              บันทึกรหัสผ่านใหม่
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setRecoveryMode(false)}
-              className="px-3 py-2 rounded-xl border-2 border-slate-900 bg-white text-xs font-bold"
+              onClick={async () => {
+                await navigator.clipboard.writeText(passcodeOnlySql);
+                setCopiedPasscodeSql(true);
+                soundEngine.playCoinSound();
+                setTimeout(() => setCopiedPasscodeSql(false), 4000);
+              }}
+              className="btn-game-yellow text-xs py-2 px-4"
             >
-              ปิด
+              {copiedPasscodeSql
+                ? '✅ คัดลอกแล้ว! นำไปวางกด Run แล้วรีเฟรชหน้านี้ได้เลย'
+                : '📋 คัดลอกคำสั่งปลดล็อกถาวร'}
             </button>
+            {(() => {
+              const ref = getSupabaseProjectRef();
+              return ref ? (
+                <a
+                  href={`https://supabase.com/dashboard/project/${ref}/sql/new`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3.5 py-2 rounded-xl bg-kw-blue text-white border-2 border-slate-900 font-extrabold text-xs"
+                >
+                  เปิด Supabase SQL Editor ↗
+                </a>
+              ) : null;
+            })()}
           </div>
-        </form>
-      )}
-
-      {/* Teacher Sign-In Box with 1-Click Saved Account Selector & Password Reset */}
-      {(!isSupabaseConfigured || !user) && (
-        <div id="teacher-auth-section" className="card-game p-5 bg-amber-50 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="text-sm font-bold text-slate-900">
-              🔑 <strong>เข้าสู่ระบบบัญชีคุณครู:</strong> เลือกบัญชีที่เคยสมัครไว้ด้านล่าง หรือกรอกอีเมลเพื่อจัดการข้อสอบ
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowTeacherAuthBox((v) => !v)}
-              className="px-3 py-1.5 rounded-xl bg-white border-2 border-slate-900 text-xs font-extrabold"
-            >
-              {showTeacherAuthBox ? 'ย่อลง' : 'เปิดฟอร์มเข้าสู่ระบบ'}
-            </button>
-          </div>
-
-          {showTeacherAuthBox && (
-            <form
-              onSubmit={handleTeacherAuth}
-              className="p-4 sm:p-5 rounded-2xl bg-white border-3 border-slate-900 space-y-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setTeacherAuthMode('signin')}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border-2 border-slate-900 ${
-                      teacherAuthMode === 'signin' ? 'bg-kw-blue text-white' : 'bg-slate-100'
-                    }`}
-                  >
-                    เข้าสู่ระบบครู (Sign In)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTeacherAuthMode('signup')}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border-2 border-slate-900 ${
-                      teacherAuthMode === 'signup' ? 'bg-kw-orange text-white' : 'bg-slate-100'
-                    }`}
-                  >
-                    สมัครบัญชีใหม่ (Sign Up)
-                  </button>
-                </div>
-
-                {teacherAuthMode === 'signin' && (
-                  <button
-                    type="button"
-                    disabled={actionLoading}
-                    onClick={handleSendPasswordReset}
-                    className="text-xs font-extrabold text-kw-blue underline hover:text-slate-900"
-                  >
-                    ลืมรหัสผ่านอีเมลนี้? ส่งลิงก์ตั้งรหัสใหม่
-                  </button>
-                )}
-              </div>
-
-              {/* 1-Click Saved Teacher Account Picker (Helps immediately when forgetting which email was used!) */}
-              {teacherAuthMode === 'signin' && registeredTeachers.length > 0 && (
-                <div className="p-3 rounded-xl bg-sky-50 border-2 border-sky-200 space-y-1.5">
-                  <div className="text-xs font-extrabold text-slate-800">
-                    📧 บัญชีคุณครูที่พบในระบบ (คลิกเลือกได้เลย ไม่ต้องพิมพ์เอง):
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {registeredTeachers.map((acc) => {
-                      const active = teacherEmail.trim().toLowerCase() === acc.email.toLowerCase();
-                      return (
-                        <button
-                          key={acc.id}
-                          type="button"
-                          onClick={() => {
-                            soundEngine.playClickSound();
-                            setTeacherEmail(acc.email);
-                            setAuthBoxError(null);
-                          }}
-                          className={`px-3 py-1.5 rounded-xl border-2 border-slate-900 text-xs font-extrabold transition ${
-                            active
-                              ? 'bg-kw-yellow text-slate-900 shadow-sm'
-                              : 'bg-white text-slate-700 hover:bg-amber-50'
-                          }`}
-                        >
-                          {acc.display_name ? `${acc.display_name} (${acc.email})` : acc.email}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-                {teacherAuthMode === 'signup' && (
-                  <div className="md:col-span-3">
-                    <label className="block text-xs font-bold mb-1">ชื่อคุณครู</label>
-                    <input
-                      type="text"
-                      minLength={2}
-                      maxLength={28}
-                      value={teacherDisplayName}
-                      onChange={(e) => setTeacherDisplayName(e.target.value)}
-                      placeholder="เช่น ครูเมล"
-                      className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-semibold"
-                      required
-                    />
-                  </div>
-                )}
-
-                <div className={teacherAuthMode === 'signup' ? 'md:col-span-4' : 'md:col-span-5'}>
-                  <label className="block text-xs font-bold mb-1">อีเมลคุณครู</label>
-                  <input
-                    type="email"
-                    value={teacherEmail}
-                    onChange={(e) => setTeacherEmail(e.target.value)}
-                    placeholder="teacher@gmail.com"
-                    className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-bold"
-                    required
-                  />
-                </div>
-
-                <div className={teacherAuthMode === 'signup' ? 'md:col-span-3' : 'md:col-span-4'}>
-                  <label className="block text-xs font-bold mb-1">รหัสผ่านอีเมล</label>
-                  <input
-                    type="password"
-                    minLength={6}
-                    value={teacherPassword}
-                    onChange={(e) => setTeacherPassword(e.target.value)}
-                    placeholder="กรอกรหัสผ่าน..."
-                    className="w-full rounded-xl border-2 border-slate-900 px-3 py-2 text-sm font-bold"
-                    required
-                  />
-                </div>
-
-                <div className={teacherAuthMode === 'signup' ? 'md:col-span-2' : 'md:col-span-3'}>
-                  <button
-                    type="submit"
-                    disabled={actionLoading || !isSupabaseConfigured}
-                    className="btn-game-green w-full text-xs py-2.5"
-                  >
-                    {actionLoading
-                      ? 'กำลังเข้าสู่ระบบ...'
-                      : teacherAuthMode === 'signin'
-                        ? 'เข้าสู่ระบบคุณครู'
-                        : 'สมัครบัญชีครู'}
-                  </button>
-                </div>
-              </div>
-
-              {resetEmailNotice && (
-                <div className="p-3 rounded-xl bg-emerald-100 border-2 border-emerald-600 text-emerald-950 text-xs font-bold">
-                  {resetEmailNotice}
-                </div>
-              )}
-
-              {authBoxError && (
-                <div className="p-3.5 rounded-xl bg-red-100 border-2 border-red-600 text-red-900 text-xs font-bold space-y-2">
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{authBoxError}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={handleSendPasswordReset}
-                      className="px-3 py-1.5 rounded-lg bg-kw-blue text-white border-2 border-slate-900 font-extrabold text-xs"
-                    >
-                      📧 ส่งลิงก์ตั้งรหัสผ่านใหม่เข้าอีเมลนี้
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(SUPABASE_TEACHER_AUTH_FIX_SQL);
-                        setCopiedAuthFixSql(true);
-                        setTimeout(() => setCopiedAuthFixSql(false), 3500);
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-kw-yellow text-slate-900 border-2 border-slate-900 font-extrabold text-xs"
-                    >
-                      {copiedAuthFixSql
-                        ? '✅ คัดลอก SQL แล้ว!'
-                        : '📋 คัดลอก SQL ยืนยันบัญชีครูอัตโนมัติ'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </form>
-          )}
         </div>
       )}
 
@@ -1146,15 +898,10 @@ export const TeacherDashboard: React.FC = () => {
               <span className="w-2 h-2 rounded-full bg-emerald-600" />
               <span>ระบบจัดการข้อสอบคุณครู</span>
             </span>
-            {user?.email && (
-              <span className="px-2.5 py-1 rounded-full bg-white text-slate-700 text-xs font-bold border border-slate-300">
-                {user.email}
-              </span>
-            )}
           </div>
 
           <h1 className="font-game text-2xl sm:text-3xl font-extrabold text-slate-900">
-            สวัสดีคุณครู {profile?.display_name || user?.email?.split('@')[0] || ''}
+            สวัสดีคุณครู {profile?.display_name || 'ครูเมล'}
           </h1>
 
           {/* Compact Inline Summary Badges (Replaces giant cluttered KPI boxes) */}
@@ -1449,8 +1196,10 @@ export const TeacherDashboard: React.FC = () => {
                               type="button"
                               onClick={async (e) => {
                                 e.stopPropagation();
-                                if (!user) return;
-                                const copy = await duplicateQuiz(qz.id, user.id);
+                                const silent = await ensureSilentTeacherSession();
+                                const tid = user?.id || silent.userId || activeTeacherId;
+                                if (!tid) return;
+                                const copy = await duplicateQuiz(qz.id, tid);
                                 setQuizzes((prev) => [copy, ...prev]);
                               }}
                               className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950"
@@ -1536,24 +1285,19 @@ export const TeacherDashboard: React.FC = () => {
               {(showSmartPaste || !selectedQuiz || (selectedQuiz.questions?.length ?? 0) === 0) && (
                 <SmartPasteQuestionImporter
                   quizTitle={selectedQuiz?.title}
-                  isLoggedIn={Boolean(user)}
+                  isLoggedIn={true}
                   onRequestTeacherLogin={() => {
-                    setShowTeacherAuthBox(true);
-                    document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
+                    void ensureSilentTeacherSession();
                   }}
                   onSaveBulkQuestions={async (drafts: ParsedDraftQuestion[]) => {
-                    if (!user) {
-                      const msg = 'กรุณาเข้าสู่ระบบบัญชีคุณครูด้านบนก่อนบันทึกโจทย์ลงฐานข้อมูล';
-                      setError(msg);
-                      setShowTeacherAuthBox(true);
-                      document.getElementById('teacher-auth-section')?.scrollIntoView({ behavior: 'smooth' });
-                      throw new Error(msg);
-                    }
                     setError(null);
                     setSaveSuccess(null);
+                    const silent = await ensureSilentTeacherSession();
+                    const tid = user?.id || silent.userId || activeTeacherId;
+                    if (!tid) throw new Error('ไม่พบข้อมูลผู้สอนในระบบ');
                     let targetQuiz = selectedQuiz;
                     if (!targetQuiz) {
-                      targetQuiz = await createQuiz(user.id, {
+                      targetQuiz = await createQuiz(tid, {
                         title: quizTitle.trim() || `ชุดข้อสอบใหม่ (${new Date().toLocaleDateString('th-TH')})`,
                         description: 'สร้างจากระบบวางโจทย์อัตโนมัติ',
                         subject: quizSubject || 'ทั่วไป',
@@ -1576,7 +1320,7 @@ export const TeacherDashboard: React.FC = () => {
                         choices: d.choices,
                       });
                     }
-                    const refreshed = await fetchTeacherQuizzes(user.id);
+                    const refreshed = await fetchTeacherQuizzes(tid);
                     setQuizzes(refreshed);
                     setSelectedQuiz(refreshed.find((q) => q.id === targetQuiz!.id) ?? null);
                     setShowSmartPaste(false);
@@ -1585,7 +1329,7 @@ export const TeacherDashboard: React.FC = () => {
                 />
               )}
 
-              {/* Saved Questions List inside Selected Quiz (Prominent right below Smart Paste!) */}
+              {/* Saved Questions List inside Selected Quiz */}
               {selectedQuiz && (
                 <div id="saved-questions-section" className="card-game p-5 sm:p-6 space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-3 border-b-2 border-slate-200 pb-3">
@@ -1601,18 +1345,21 @@ export const TeacherDashboard: React.FC = () => {
                         <form
                           onSubmit={async (e) => {
                             e.preventDefault();
-                            if (!user) return;
                             try {
                               setActionLoading(true);
                               setError(null);
+                              const silent = await ensureSilentTeacherSession();
+                              const tid = user?.id || silent.userId || activeTeacherId;
                               await updateQuizDetails(selectedQuiz.id, {
                                 title: renameQuizDraft,
                                 subject: renameQuizSubjectDraft,
                                 description: renameQuizDescDraft,
                               });
-                              const refreshed = await fetchTeacherQuizzes(user.id);
-                              setQuizzes(refreshed);
-                              setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
+                              if (tid) {
+                                const refreshed = await fetchTeacherQuizzes(tid);
+                                setQuizzes(refreshed);
+                                setSelectedQuiz(refreshed.find((q) => q.id === selectedQuiz.id) ?? null);
+                              }
                               setRenamingQuizId(null);
                               soundEngine.playCoinSound();
                               setSaveSuccess(`✅ บันทึกการแก้ไขชุดข้อสอบ "${renameQuizDraft.trim()}" เรียบร้อยแล้ว!`);
@@ -1749,7 +1496,7 @@ export const TeacherDashboard: React.FC = () => {
                         const sortedChoices = (q.answer_choices ?? [])
                           .slice()
                           .sort((a, b) => a.sort_order - b.sort_order);
-                        const canQuickSwitchChoice = q.question_type !== 'text_quiz' && Boolean(user);
+                        const canQuickSwitchChoice = q.question_type !== 'text_quiz';
 
                         return (
                           <div
@@ -1824,9 +1571,11 @@ export const TeacherDashboard: React.FC = () => {
                                   <button
                                     type="button"
                                     onClick={async () => {
-                                      if (!user) return;
+                                      const silent = await ensureSilentTeacherSession();
+                                      const tid = user?.id || silent.userId || activeTeacherId;
+                                      if (!tid) return;
                                       await updateQuestionImageOnly(q.id, null);
-                                      const refreshed = await fetchTeacherQuizzes(user.id);
+                                      const refreshed = await fetchTeacherQuizzes(tid);
                                       setQuizzes(refreshed);
                                       setSelectedQuiz(
                                         refreshed.find((item) => item.id === selectedQuiz.id) ?? null
@@ -1854,12 +1603,15 @@ export const TeacherDashboard: React.FC = () => {
                                   className="hidden"
                                   onChange={async (e) => {
                                     const file = e.target.files?.[0];
-                                    if (!file || !user) return;
+                                    if (!file) return;
                                     try {
                                       setActionLoading(true);
+                                      const silent = await ensureSilentTeacherSession();
+                                      const tid = user?.id || silent.userId || activeTeacherId;
+                                      if (!tid) return;
                                       const url = await uploadQuestionImage(file);
                                       await updateQuestionImageOnly(q.id, url);
-                                      const refreshed = await fetchTeacherQuizzes(user.id);
+                                      const refreshed = await fetchTeacherQuizzes(tid);
                                       setQuizzes(refreshed);
                                       setSelectedQuiz(
                                         refreshed.find((item) => item.id === selectedQuiz.id) ?? null
@@ -1910,14 +1662,17 @@ export const TeacherDashboard: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  if (!user) return;
                                   if (!window.confirm(`ยืนยันลบคำถามข้อที่ ${idx + 1} ใช่หรือไม่?`)) return;
+                                  const silent = await ensureSilentTeacherSession();
+                                  const tid = user?.id || silent.userId || activeTeacherId;
                                   await deleteQuestion(q.id);
-                                  const refreshed = await fetchTeacherQuizzes(user.id);
-                                  setQuizzes(refreshed);
-                                  setSelectedQuiz(
-                                    refreshed.find((item) => item.id === selectedQuiz.id) ?? null
-                                  );
+                                  if (tid) {
+                                    const refreshed = await fetchTeacherQuizzes(tid);
+                                    setQuizzes(refreshed);
+                                    setSelectedQuiz(
+                                      refreshed.find((item) => item.id === selectedQuiz.id) ?? null
+                                    );
+                                  }
                                 }}
                                 className="p-2 rounded-xl border-2 border-slate-900 bg-red-100 hover:bg-red-200 text-red-700"
                                 title="ลบคำถาม"

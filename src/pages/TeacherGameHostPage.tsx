@@ -32,6 +32,7 @@ import {
   advanceGameQuestionRPC,
   createGameRoomRPC,
   deleteRoomParticipant,
+  ensureSilentTeacherSession,
   exportDetailedRoomReportCSV,
   exportDetailedRoomReportExcel,
   exportScoresToCSV,
@@ -44,6 +45,7 @@ import {
   finalizeGameRoomRPC,
   getPublicQuestionPayloadRPC,
   pardonParticipantRPC,
+  resolveDefaultTeacherId,
   subscribeToGameRoomRealtime,
   updateGameRoomMode,
   updateGameRoomPin,
@@ -141,8 +143,12 @@ export const TeacherGameHostPage: React.FC = () => {
       const parts = await fetchRoomParticipants(roomId);
       setParticipants(parts);
 
-      if (user) {
-        const teacherQuizzes = await fetchTeacherQuizzes(user.id);
+      if (!user) {
+        await ensureSilentTeacherSession().catch(() => null);
+      }
+      const effectiveTeacherId = user?.id || (await resolveDefaultTeacherId());
+      if (effectiveTeacherId) {
+        const teacherQuizzes = await fetchTeacherQuizzes(effectiveTeacherId);
         const foundQuiz = teacherQuizzes.find((q) => q.id === rm.quiz_id) ?? null;
         setQuiz(foundQuiz);
       }
@@ -169,12 +175,12 @@ export const TeacherGameHostPage: React.FC = () => {
 
   // Realtime Subscription
   useEffect(() => {
-    if (!roomId || !user) return;
+    if (!roomId) return;
 
     const sub = subscribeToGameRoomRealtime(
       roomId,
       {
-        id: user.id,
+        id: user?.id || 'teacher_host',
         nickname: profile?.display_name || 'Teacher Host',
         role: 'teacher',
       },
