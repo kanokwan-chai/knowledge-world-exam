@@ -10,6 +10,8 @@ class SoundEngine {
   private bgmInterval: number | null = null;
   private bgmMode: 'adventure' | 'quiz' | 'victory' = 'adventure';
   private stepIndex: number = 0;
+  private lastVoiceAt: number = 0;
+  private lastBattleSfxAt: number = 0;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -153,6 +155,9 @@ class SoundEngine {
 
   // 10. 3D Dash & Fireball Attack Impact Sound
   public playAttackHitSound() {
+    const now = Date.now();
+    if (now - this.lastBattleSfxAt < 400) return;
+    this.lastBattleSfxAt = now;
     // Whoosh dash
     this.playTone(620, 0.16, 'sawtooth', 0.22, 0, 140);
     // Explosion impact
@@ -162,17 +167,25 @@ class SoundEngine {
 
   // 11. 3D Magnet Steal Game EXP Sound
   public playStealExpSound() {
+    const now = Date.now();
+    if (now - this.lastBattleSfxAt < 400) return;
+    this.lastBattleSfxAt = now;
     const sweep = [320, 440, 587, 784, 1046];
     sweep.forEach((f, i) => {
       this.playTone(f, 0.09, 'sine', 0.18, i * 0.055, f * 1.25);
     });
   }
 
-  // 12. Interactive Character Voice Synthesizer (Thai Voice Reactions)
+  // 12. Interactive Character Voice Synthesizer (Thai Voice Reactions — throttled to prevent UI freeze)
   public speakCharacterVoice(text: string, isFemale: boolean = false) {
     if (this.isMuted || typeof window === 'undefined' || !('speechSynthesis' in window)) {
       return;
     }
+    const now = Date.now();
+    if (now - this.lastVoiceAt < 2500) {
+      return;
+    }
+    this.lastVoiceAt = now;
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);

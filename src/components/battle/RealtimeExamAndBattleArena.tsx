@@ -56,18 +56,21 @@ export const RealtimeExamAndBattleArena: React.FC<RealtimeExamAndBattleArenaProp
   const [projectileType, setProjectileType] = useState<'none' | 'fireball' | 'steal' | 'heal'>('none');
   const [floatingDamageText, setFloatingDamageText] = useState<string | null>(null);
   const [voiceSubtitle, setVoiceSubtitle] = useState<string | null>(null);
+  const [cooldownBusy, setCooldownBusy] = useState<boolean>(false);
 
   const activeStudents = students.filter((s) => !s.is_disqualified);
   const attacker = students.find((s) => s.participant_id === attackerId) || activeStudents[0];
   const target = students.find((s) => s.participant_id === targetId) || activeStudents[1] || activeStudents[0];
 
   const triggerBattleAction = (action: 'fireball' | 'steal_exp' | 'self_heal') => {
-    if (!attacker || !target) return;
+    if (!attacker || !target || cooldownBusy) return;
+    setCooldownBusy(true);
+    setTimeout(() => setCooldownBusy(false), 1200);
     const isFemale = attacker.avatar_config.gender === 'female';
     const nowStr = new Date().toLocaleTimeString('th-TH', { hour12: false });
 
     if (action === 'fireball') {
-      const dmg = 350;
+      const dmg = Math.min(150, target.game_exp_score);
       soundEngine.playAttackHitSound();
       const speech = `ย๊ากกก! ${attacker.nickname} พุ่งยิงลูกไฟลดแต้มเกม ${target.nickname} สามร้อยห้าสิบแต้ม! คะแนนสอบจริงไม่ลดนะจ๊ะ!`;
       soundEngine.speakCharacterVoice(speech, isFemale);
@@ -109,9 +112,9 @@ export const RealtimeExamAndBattleArena: React.FC<RealtimeExamAndBattleArenaProp
       onBattleLogsChange(nextLogs);
       saveDemoBattleLogs(nextLogs);
     } else if (action === 'steal_exp') {
-      const stolen = Math.min(250, target.game_exp_score);
+      const stolen = Math.min(100, target.game_exp_score);
       soundEngine.playStealExpSound();
-      const speech = `ฮ่าๆ! ขอแย่งแต้มเกมจาก ${target.nickname} สองร้อยห้าสิบแต้ม มาอัปเลเวลให้ตัวเองหน่อยนะ!`;
+      const speech = `ฮ่าๆ! ขอแย่งแต้มเกมจาก ${target.nickname} หนึ่งร้อยแต้ม มาอัปเลเวลให้ตัวเองหน่อยนะ!`;
       soundEngine.speakCharacterVoice(speech, isFemale);
       setVoiceSubtitle(`🗣️ "${speech}"`);
 
@@ -153,9 +156,9 @@ export const RealtimeExamAndBattleArena: React.FC<RealtimeExamAndBattleArenaProp
       onBattleLogsChange(nextLogs);
       saveDemoBattleLogs(nextLogs);
     } else {
-      const boost = 400;
+      const boost = 150;
       soundEngine.playPowerUpSound();
-      const speech = `เย้! ตอบข้อสอบถูก ได้หนึ่งคะแนนจริง แถมเพิ่มพลังแต้มเกมให้ตัวเองสี่ร้อยแต้ม!`;
+      const speech = `เย้! ตอบข้อสอบถูก ได้หนึ่งคะแนนจริง แถมเพิ่มพลังแต้มเกมให้ตัวเองหนึ่งร้อยห้าสิบแต้ม!`;
       soundEngine.speakCharacterVoice(speech, isFemale);
       setVoiceSubtitle(`🗣️ "${speech}"`);
 
@@ -315,29 +318,32 @@ export const RealtimeExamAndBattleArena: React.FC<RealtimeExamAndBattleArenaProp
                 <div className="w-full space-y-2">
                   <button
                     type="button"
+                    disabled={cooldownBusy}
                     onClick={() => triggerBattleAction('fireball')}
-                    className="btn-game-red w-full py-2.5 text-xs flex items-center justify-center gap-2"
+                    className="btn-game-red w-full py-2.5 text-xs flex items-center justify-center gap-2 disabled:opacity-50"
                   >
                     <Flame className="w-4 h-4 fill-kw-yellow" />
-                    <span>พุ่งยิงลูกไฟลดแต้มเกมเพื่อน (-350 EXP)</span>
+                    <span>พุ่งยิงลูกไฟลดแต้มเกมเพื่อน (-150 EXP)</span>
                   </button>
 
                   <button
                     type="button"
+                    disabled={cooldownBusy}
                     onClick={() => triggerBattleAction('steal_exp')}
-                    className="btn-game-orange w-full py-2.5 text-xs flex items-center justify-center gap-2"
+                    className="btn-game-orange w-full py-2.5 text-xs flex items-center justify-center gap-2 disabled:opacity-50"
                   >
                     <Magnet className="w-4 h-4" />
-                    <span>ดูดแย่งแต้มเกมเพื่อน (+250 EXP มาให้เรา)</span>
+                    <span>ดูดแย่งแต้มเกมเพื่อน (+100 EXP มาให้เรา)</span>
                   </button>
 
                   <button
                     type="button"
+                    disabled={cooldownBusy}
                     onClick={() => triggerBattleAction('self_heal')}
-                    className="btn-game-green w-full py-2.5 text-xs flex items-center justify-center gap-2"
+                    className="btn-game-green w-full py-2.5 text-xs flex items-center justify-center gap-2 disabled:opacity-50"
                   >
                     <Sparkles className="w-4 h-4" />
-                    <span>บัฟเพิ่มแต้มเกมให้ตัวเอง (+400 EXP)</span>
+                    <span>บัฟเพิ่มแต้มเกมให้ตัวเอง (+150 EXP)</span>
                   </button>
                 </div>
               </div>

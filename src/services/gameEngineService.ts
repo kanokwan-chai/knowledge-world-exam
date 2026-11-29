@@ -457,6 +457,7 @@ export async function saveQuestionWithChoices(
     .single();
 
   if (fetchErr) throw new Error(fetchErr.message);
+  invalidateQuizReportCache(quizId);
   return fullQ;
 }
 
@@ -488,6 +489,7 @@ export async function swapQuestionSortOrder(
 export async function deleteQuestion(questionId: string): Promise<void> {
   const { error } = await supabase.from('questions').delete().eq('id', questionId);
   if (error) throw new Error(error.message);
+  invalidateQuizReportCache();
 }
 
 export async function setQuestionCorrectChoice(
@@ -506,6 +508,7 @@ export async function setQuestionCorrectChoice(
     .eq('id', correctChoiceId)
     .eq('question_id', questionId);
   if (setErr) throw new Error(setErr.message);
+  invalidateQuizReportCache();
 }
 
 async function compressImageFileToDataUrl(file: File): Promise<string> {
@@ -731,87 +734,119 @@ export async function fetchGameRoomByPin(pinCode: string): Promise<GameRoom | nu
   return data;
 }
 
-export async function fetchRoomParticipants(roomId: string): Promise<GameParticipant[]> {
-  const [partRes, ansRes] = await Promise.all([
-    supabase
-      .from('game_participants')
-      .select('*')
-      .eq('room_id', roomId),
-    supabase
-      .from('game_answers')
-      .select('*')
-      .eq('room_id', roomId),
-  ]);
+const inFlightParticipantsMap = new Map<string, Promise<GameParticipant[]>>();
+const quizReportMetaCache = new Map<
+  string,
+  { expiresAt: number; data: { id: string; title: string; subject: string; questions: Question[] } }
+>();
 
-  if (partRes.error) throw new Error(partRes.error.message);
-
-  // Aggregate authoritative scores from game_answers so Podium & Audit Table ALWAYS match 100% (including after pardon!)
-  const aggByParticipant = new Map<
-    string,
-    { correct: number; points: number; responseMs: number }
-  >();
-
-  if (!ansRes.error && ansRes.data) {
-    for (const a of ansRes.data as Array<{
-      participant_id: string;
-      is_correct: boolean;
-      total_points_awarded?: number;
-      response_time_ms?: number;
-    }>) {
-      const cur = aggByParticipant.get(a.participant_id) || {
-        correct: 0,
-        points: 0,
-        responseMs: 0,
-      };
-      if (a.is_correct) {
-        cur.correct += 1;
-        cur.points += Number(a.total_points_awarded || 1000);
-      } else {
-        cur.points += Number(a.total_points_awarded || 0);
-      }
-      cur.responseMs += Number(a.response_time_ms || 0);
-      aggByParticipant.set(a.participant_id, cur);
-    }
+export function invalidateQuizReportCache(quizId?: string): void {
+  if (quizId) {
+    quizReportMetaCache.delete(quizId);
+  } else {
+    quizReportMetaCache.clear();
   }
+}
 
-  const normalized: GameParticipant[] = ((partRes.data ?? []) as GameParticipant[]).map((p) => {
-    const agg = aggByParticipant.get(p.id);
-    const actualCorrect = Math.max(p.correct_count || 0, agg?.correct || 0);
-    const actualResponseMs = p.total_response_ms > 0 ? p.total_response_ms : agg?.responseMs || 0;
+export async function fetchRoomParticipants(
+  roomId: string,
+  options?: { reconcileAnswers?: boolean }
+): Promise<GameParticipant[]> {
+  const reconcile = Boolean(options?.reconcileAnswers);
+  const cacheKey = `${roomId}_${reconcile ? 'full' : 'fast'}`;
+  const existing = inFlightParticipantsMap.get(cacheKey);
+  if (existing) return existing;
 
-    // When disqualified: Game pts = 0, but keep actual correct_count intact so teacher sees both cheating status & true answers!
-    if (p.is_disqualified) {
+  const task = (async () => {
+    const partPromise = supabase.from('game_participants').select('*').eq('room_id', roomId);
+    const ansPromise = reconcile
+      ? supabase
+          .from('game_answers')
+          .select('participant_id, is_correct, total_points_awarded, response_time_ms')
+          .eq('room_id', roomId)
+      : Promise.resolve({ data: null, error: null });
+
+    const [partRes, ansRes] = await Promise.all([partPromise, ansPromise]);
+
+    if (partRes.error) throw new Error(partRes.error.message);
+
+    // Aggregate authoritative scores from game_answers when requested (Host Audit / Pardon / Final Report)
+    const aggByParticipant = new Map<
+      string,
+      { correct: number; points: number; responseMs: number }
+    >();
+
+    if (reconcile && !ansRes.error && ansRes.data) {
+      for (const a of ansRes.data as Array<{
+        participant_id: string;
+        is_correct: boolean;
+        total_points_awarded?: number;
+        response_time_ms?: number;
+      }>) {
+        const cur = aggByParticipant.get(a.participant_id) || {
+          correct: 0,
+          points: 0,
+          responseMs: 0,
+        };
+        if (a.is_correct) {
+          cur.correct += 1;
+          cur.points += Number(a.total_points_awarded || 1000);
+        } else {
+          cur.points += Number(a.total_points_awarded || 0);
+        }
+        cur.responseMs += Number(a.response_time_ms || 0);
+        aggByParticipant.set(a.participant_id, cur);
+      }
+    }
+
+    const normalized: GameParticipant[] = ((partRes.data ?? []) as GameParticipant[]).map((p) => {
+      const agg = aggByParticipant.get(p.id);
+      const actualCorrect = Math.max(p.correct_count || 0, agg?.correct || 0);
+      const actualResponseMs = p.total_response_ms > 0 ? p.total_response_ms : agg?.responseMs || 0;
+
+      // When disqualified: Game pts = 0, but keep actual correct_count intact so teacher sees both cheating status & true answers!
+      if (p.is_disqualified) {
+        return {
+          ...p,
+          correct_count: actualCorrect,
+          current_score: 0,
+          total_response_ms: actualResponseMs,
+        };
+      }
+
+      if (!agg) return p;
+      const restoredScore = Math.max(
+        p.current_score || 0,
+        agg.points > 0 ? agg.points : actualCorrect * 1000
+      );
       return {
         ...p,
         correct_count: actualCorrect,
-        current_score: 0,
+        current_score: restoredScore,
         total_response_ms: actualResponseMs,
       };
-    }
+    });
 
-    if (!agg) return p;
-    const restoredScore = Math.max(
-      p.current_score || 0,
-      agg.points > 0 ? agg.points : actualCorrect * 1000
-    );
-    return {
-      ...p,
-      correct_count: actualCorrect,
-      current_score: restoredScore,
-      total_response_ms: actualResponseMs,
-    };
-  });
+    // Deterministic Podium ranking: non-disqualified first -> current_score DESC -> correct_count DESC -> total_response_ms ASC
+    normalized.sort((a, b) => {
+      const dqDiff = Number(Boolean(a.is_disqualified)) - Number(Boolean(b.is_disqualified));
+      if (dqDiff !== 0) return dqDiff;
+      if (b.current_score !== a.current_score) return b.current_score - a.current_score;
+      if (b.correct_count !== a.correct_count) return b.correct_count - a.correct_count;
+      return (a.total_response_ms || 0) - (b.total_response_ms || 0);
+    });
 
-  // Deterministic Podium ranking: non-disqualified first -> current_score DESC -> correct_count DESC -> total_response_ms ASC
-  normalized.sort((a, b) => {
-    const dqDiff = Number(Boolean(a.is_disqualified)) - Number(Boolean(b.is_disqualified));
-    if (dqDiff !== 0) return dqDiff;
-    if (b.current_score !== a.current_score) return b.current_score - a.current_score;
-    if (b.correct_count !== a.correct_count) return b.correct_count - a.correct_count;
-    return (a.total_response_ms || 0) - (b.total_response_ms || 0);
-  });
+    return normalized;
+  })();
 
-  return normalized;
+  inFlightParticipantsMap.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    setTimeout(() => {
+      inFlightParticipantsMap.delete(cacheKey);
+    }, 600);
+  }
 }
 
 export async function getPublicQuestionPayloadRPC(
@@ -939,52 +974,62 @@ export function subscribeToGameRoomRealtime(
   const channel = supabase.channel(`kw_room_${roomId}`, {
     config: {
       presence: { key: participantMeta.id },
-      broadcast: { self: true },
+      broadcast: { self: false },
     },
   });
 
-  // 1. Postgres Changes on game_rooms
-  channel.on(
-    'postgres_changes',
-    { event: '*', schema: 'public', table: 'game_rooms', filter: `id=eq.${roomId}` },
-    (payload) => {
-      if (payload.new && handlers.onRoomUpdated) {
-        handlers.onRoomUpdated(payload.new as GameRoom);
+  // 1. Postgres Changes on game_rooms (needed by both teacher & students)
+  if (handlers.onRoomUpdated) {
+    channel.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_rooms', filter: `id=eq.${roomId}` },
+      (payload) => {
+        if (payload.new && handlers.onRoomUpdated) {
+          handlers.onRoomUpdated(payload.new as GameRoom);
+        }
       }
-    }
-  );
+    );
+  }
 
-  // 2. Postgres Changes on game_participants
-  channel.on(
-    'postgres_changes',
-    { event: '*', schema: 'public', table: 'game_participants', filter: `room_id=eq.${roomId}` },
-    () => {
-      handlers.onParticipantsChanged?.();
-    }
-  );
+  // 2. Postgres Changes on game_participants (only attach when caller listens — prevents 40x40 fanout storm!)
+  if (handlers.onParticipantsChanged) {
+    channel.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_participants', filter: `room_id=eq.${roomId}` },
+      () => {
+        handlers.onParticipantsChanged?.();
+      }
+    );
+  }
 
-  // 3. Postgres Changes on game_answers
-  channel.on(
-    'postgres_changes',
-    { event: 'INSERT', schema: 'public', table: 'game_answers', filter: `room_id=eq.${roomId}` },
-    () => {
-      handlers.onAnswerCountChanged?.();
-    }
-  );
+  // 3. Postgres Changes on game_answers (Teacher Host only!)
+  if (handlers.onAnswerCountChanged) {
+    channel.on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'game_answers', filter: `room_id=eq.${roomId}` },
+      () => {
+        handlers.onAnswerCountChanged?.();
+      }
+    );
+  }
 
   // 4. Low-latency Broadcast events
-  channel.on('broadcast', { event: 'game_event' }, ({ payload }) => {
-    if (payload && handlers.onBroadcastEvent) {
-      handlers.onBroadcastEvent(payload as RealtimeBroadcastEvent);
-    }
-  });
+  if (handlers.onBroadcastEvent) {
+    channel.on('broadcast', { event: 'game_event' }, ({ payload }) => {
+      if (payload && handlers.onBroadcastEvent) {
+        handlers.onBroadcastEvent(payload as RealtimeBroadcastEvent);
+      }
+    });
+  }
 
-  // 5. Presence tracking
-  channel.on('presence', { event: 'sync' }, () => {
-    const state = channel.presenceState();
-    const onlineIds = Object.keys(state);
-    handlers.onPresenceSync?.(onlineIds);
-  });
+  // 5. Presence tracking (only evaluate sync callbacks on Teacher Host)
+  if (handlers.onPresenceSync) {
+    channel.on('presence', { event: 'sync' }, () => {
+      const state = channel.presenceState();
+      const onlineIds = Object.keys(state);
+      handlers.onPresenceSync?.(onlineIds);
+    });
+  }
 
   channel.subscribe(async (status) => {
     handlers.onConnectionStatusChange?.(status);
@@ -1227,14 +1272,21 @@ export async function fetchRoomDetailedReport(roomId: string): Promise<RoomDetai
   const room = await fetchGameRoomById(roomId);
   if (!room) throw new Error('ไม่พบห้องสอบนี้');
 
+  const now = Date.now();
+  const cachedQuiz = quizReportMetaCache.get(room.quiz_id);
+  const quizPromise =
+    cachedQuiz && cachedQuiz.expiresAt > now
+      ? Promise.resolve({ data: cachedQuiz.data, error: null })
+      : supabase
+          .from('quizzes')
+          .select('id, title, subject, questions(*, answer_choices(*))')
+          .eq('id', room.quiz_id)
+          .single();
+
   const [{ data: quizData, error: qErr }, participants, { data: answersData, error: aErr }] =
     await Promise.all([
-      supabase
-        .from('quizzes')
-        .select('id, title, subject, questions(*, answer_choices(*))')
-        .eq('id', room.quiz_id)
-        .single(),
-      fetchRoomParticipants(roomId),
+      quizPromise,
+      fetchRoomParticipants(roomId, { reconcileAnswers: true }),
       supabase
         .from('game_answers')
         .select('question_id, participant_id, selected_choice_id, text_answer, is_correct, response_time_ms')
@@ -1247,6 +1299,18 @@ export async function fetchRoomDetailedReport(roomId: string): Promise<RoomDetai
   const questions: Question[] = ((quizData?.questions ?? []) as Question[]).sort(
     (a, b) => a.sort_order - b.sort_order
   );
+
+  if (quizData && (!cachedQuiz || cachedQuiz.expiresAt <= now)) {
+    quizReportMetaCache.set(room.quiz_id, {
+      expiresAt: now + 60000,
+      data: {
+        id: quizData.id,
+        title: quizData.title,
+        subject: quizData.subject,
+        questions,
+      },
+    });
+  }
 
   type RawAns = {
     question_id: string;

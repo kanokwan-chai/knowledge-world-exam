@@ -84,6 +84,49 @@ export const TeacherGameHostPage: React.FC = () => {
   const [expandedStudentId, setExpandedStudentId] = useState<string | null>(null);
 
   const broadcastRef = useRef<((event: RealtimeBroadcastEvent) => Promise<void>) | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshInFlightRef = useRef<boolean>(false);
+  const currentQuestionIdRef = useRef<string | null>(null);
+  const roomStatusRef = useRef<string>('lobby');
+
+  useEffect(() => {
+    currentQuestionIdRef.current = room?.current_question_id ?? null;
+    roomStatusRef.current = room?.status ?? 'lobby';
+  }, [room?.current_question_id, room?.status]);
+
+  // Coalesced refresh for high-concurrency classrooms (40+ students answering simultaneously)
+  const scheduleHostLiveRefresh = useCallback(
+    (includeAnswers = false) => {
+      if (!roomId || refreshTimerRef.current) return;
+      refreshTimerRef.current = setTimeout(async () => {
+        refreshTimerRef.current = null;
+        if (refreshInFlightRef.current) return;
+        refreshInFlightRef.current = true;
+        try {
+          const partsPromise = fetchRoomParticipants(roomId, { reconcileAnswers: true }).catch(
+            () => null
+          );
+          const qId = currentQuestionIdRef.current;
+          const ansPromise =
+            includeAnswers && qId
+              ? fetchQuestionAnswersForHost(roomId, qId).catch(() => null)
+              : Promise.resolve(null);
+          const [parts, ans] = await Promise.all([partsPromise, ansPromise]);
+          if (parts) setParticipants(parts);
+          if (ans) setAnswersForCurrentQ(ans);
+        } finally {
+          refreshInFlightRef.current = false;
+        }
+      }, 800);
+    },
+    [roomId]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
 
   const loadRoomState = useCallback(async () => {
     if (!roomId) return;
@@ -141,31 +184,17 @@ export const TeacherGameHostPage: React.FC = () => {
           getPublicQuestionPayloadRPC(roomId).then(setQuestionPayload).catch(() => null);
         },
         onParticipantsChanged: () => {
-          fetchRoomParticipants(roomId).then(setParticipants).catch(() => null);
+          scheduleHostLiveRefresh(false);
         },
         onAnswerCountChanged: () => {
-          if (room?.current_question_id) {
-            fetchQuestionAnswersForHost(roomId, room.current_question_id)
-              .then(setAnswersForCurrentQ)
-              .catch(() => null);
-          }
-          fetchRoomParticipants(roomId).then(setParticipants).catch(() => null);
+          scheduleHostLiveRefresh(true);
         },
         onBroadcastEvent: (ev) => {
-          if (
-            ev.type === 'ANSWER_SUBMITTED' ||
-            ev.type === 'POWER_USED' ||
-            ev.type === 'CHEATING_DISQUALIFIED'
-          ) {
-            if (ev.type === 'CHEATING_DISQUALIFIED') {
-              soundEngine.playWrongSound();
-            }
-            fetchRoomParticipants(roomId).then(setParticipants).catch(() => null);
-            if (room?.current_question_id) {
-              fetchQuestionAnswersForHost(roomId, room.current_question_id)
-                .then(setAnswersForCurrentQ)
-                .catch(() => null);
-            }
+          if (ev.type === 'CHEATING_DISQUALIFIED') {
+            soundEngine.playWrongSound();
+            scheduleHostLiveRefresh(true);
+          } else if (ev.type === 'ANSWER_SUBMITTED') {
+            scheduleHostLiveRefresh(true);
           }
         },
         onPresenceSync: (ids) => setOnlineIds(ids),
@@ -174,7 +203,7 @@ export const TeacherGameHostPage: React.FC = () => {
 
     broadcastRef.current = sub.broadcast;
     return () => sub.unsubscribe();
-  }, [roomId, user, profile?.display_name, room?.current_question_id]);
+  }, [roomId, user, profile?.display_name, scheduleHostLiveRefresh]);
 
   // Question Countdown Timer Display (Never auto-reveals Q1 so students can auto-advance across Q1..QN)
   useEffect(() => {
@@ -201,23 +230,39 @@ export const TeacherGameHostPage: React.FC = () => {
     }
   }, [room?.pin_code]);
 
-  // 3-second Polling Fallback for Lobby participants, active answers & real-time audit report
+  // Non-overlapping 6-second Polling Fallback for Lobby participants, active answers & real-time audit report
   useEffect(() => {
     if (!roomId || !room) return;
-    const interval = setInterval(() => {
-      fetchRoomParticipants(roomId).then(setParticipants).catch(() => null);
-      if (room.current_question_id) {
-        fetchQuestionAnswersForHost(roomId, room.current_question_id)
-          .then(setAnswersForCurrentQ)
-          .catch(() => null);
+    let cancelled = false;
+    let pollBusy = false;
+    const interval = setInterval(async () => {
+      if (pollBusy || refreshInFlightRef.current || cancelled) return;
+      pollBusy = true;
+      try {
+        if (room.status === 'lobby') {
+          const parts = await fetchRoomParticipants(roomId).catch(() => null);
+          if (!cancelled && parts) setParticipants(parts);
+        } else {
+          const [rep, ans] = await Promise.all([
+            fetchRoomDetailedReport(roomId).catch(() => null),
+            room.current_question_id
+              ? fetchQuestionAnswersForHost(roomId, room.current_question_id).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (!cancelled && rep) {
+            setLiveReport(rep);
+            setParticipants(rep.rows.map((r) => r.participant));
+          }
+          if (!cancelled && ans) setAnswersForCurrentQ(ans);
+        }
+      } finally {
+        pollBusy = false;
       }
-      if (room.status !== 'lobby') {
-        fetchRoomDetailedReport(roomId)
-          .then(setLiveReport)
-          .catch(() => null);
-      }
-    }, 3000);
-    return () => clearInterval(interval);
+    }, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [roomId, room?.status, room?.current_question_id]);
 
   const handleStartOrNextQuestion = async (nextIndex: number) => {

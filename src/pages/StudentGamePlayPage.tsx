@@ -145,9 +145,16 @@ export const StudentGamePlayPage: React.FC = () => {
   );
   const [lobbyShopMsg, setLobbyShopMsg] = useState<string | null>(null);
 
-  // Activity Mode: Target Friend Selector for PvP Attack
+  // Activity Mode: Target Friend Selector for PvP Attack (Strictly 1 skill per correct answer — anti-spam!)
   const [selectedTargetId, setSelectedTargetId] = useState<string>('');
   const [battleToast, setBattleToast] = useState<string | null>(null);
+  const [usedSkillQuestionId, setUsedSkillQuestionId] = useState<string | null>(() => {
+    if (!roomId) return null;
+    return window.sessionStorage.getItem(`kw_used_skill_${roomId}`);
+  });
+  const lastHitReceivedAtRef = useRef<number>(0);
+  const lastSkillUsedAtRef = useRef<number>(0);
+  const battleToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Serious Exam: Speed Time Bank (saves leftover seconds from fast answers to redistribute to hard questions) & Skip-to-Revisit
   const [savedBonusSeconds, setSavedBonusSeconds] = useState<number>(() => {
@@ -187,10 +194,11 @@ export const StudentGamePlayPage: React.FC = () => {
     questionPayloadRef.current = questionPayload;
   }, [questionPayload]);
 
-  // Cleanup any pending auto-advance timer on unmount
+  // Cleanup any pending auto-advance or toast timer on unmount
   useEffect(() => {
     return () => {
       if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+      if (battleToastTimerRef.current) clearTimeout(battleToastTimerRef.current);
     };
   }, []);
 
@@ -284,9 +292,11 @@ export const StudentGamePlayPage: React.FC = () => {
         window.sessionStorage.removeItem(`kw_step_${incomingRoom.id}`);
         window.sessionStorage.removeItem(`kw_timebank_${incomingRoom.id}`);
         window.sessionStorage.removeItem(`kw_fastcnt_${incomingRoom.id}`);
+        window.sessionStorage.removeItem(`kw_used_skill_${incomingRoom.id}`);
         skippedRealIndicesRef.current.clear();
         setSavedBonusSeconds(0);
         setFastAnsweredCount(0);
+        setUsedSkillQuestionId(null);
         if (
           !prevRoom ||
           prevRoom.status !== 'lobby' ||
@@ -736,53 +746,35 @@ export const StudentGamePlayPage: React.FC = () => {
       {
         onRoomUpdated: (updatedRoom) => {
           applyServerRoomUpdate(updatedRoom);
-          fetchRoomParticipants(roomId)
-            .then((parts) => {
-              setLeaderboard(parts);
-              const me = parts.find((p) => p.id === participant.id);
-              if (me) {
-                if (!me.is_disqualified && wasDisqualifiedRef.current) {
-                  handlePardonRestored(me);
-                } else {
-                  setParticipant((prev) => ({
-                    ...me,
-                    avatar_config: prev?.avatar_config || me.avatar_config,
-                  }));
-                  if (!me.is_disqualified) {
-                    setLocalDisqualifiedReason(null);
-                    disqualifyingRef.current = false;
+          // Stagger participant fetch across 40+ devices to avoid simultaneous DB spikes
+          const jitterMs = 150 + Math.floor(Math.random() * 500);
+          setTimeout(() => {
+            fetchRoomParticipants(roomId)
+              .then((parts) => {
+                setLeaderboard(parts);
+                const me = parts.find((p) => p.id === participant.id);
+                if (me) {
+                  if (!me.is_disqualified && wasDisqualifiedRef.current) {
+                    handlePardonRestored(me);
+                  } else {
+                    setParticipant((prev) => ({
+                      ...me,
+                      avatar_config: prev?.avatar_config || me.avatar_config,
+                    }));
+                    if (!me.is_disqualified) {
+                      setLocalDisqualifiedReason(null);
+                      disqualifyingRef.current = false;
+                    }
                   }
                 }
-              }
-            })
-            .catch(() => {});
-        },
-        onParticipantsChanged: () => {
-          fetchRoomParticipants(roomId)
-            .then((parts) => {
-              setLeaderboard(parts);
-              const me = parts.find((p) => p.id === participant.id);
-              if (me) {
-                if (!me.is_disqualified && wasDisqualifiedRef.current) {
-                  handlePardonRestored(me);
-                } else {
-                  setParticipant((prev) => ({
-                    ...me,
-                    avatar_config: prev?.avatar_config || me.avatar_config,
-                  }));
-                  if (!me.is_disqualified) {
-                    setLocalDisqualifiedReason(null);
-                    disqualifyingRef.current = false;
-                  }
-                }
-              }
-            })
-            .catch(() => {});
+              })
+              .catch(() => {});
+          }, jitterMs);
         },
         onBroadcastEvent: (ev) => {
           if (ev.type === 'STUDENT_PARDONED') {
             if (ev.participant_id === participant.id) {
-              fetchRoomParticipants(roomId)
+              fetchRoomParticipants(roomId, { reconcileAnswers: true })
                 .then((parts) => {
                   setLeaderboard(parts);
                   const me = parts.find((p) => p.id === participant.id);
@@ -792,7 +784,6 @@ export const StudentGamePlayPage: React.FC = () => {
                 })
                 .catch(() => {});
             }
-            syncGameState();
           } else if (
             ev.type === 'ROOM_STATUS_CHANGED' ||
             ev.type === 'GAME_FINISHED'
@@ -800,18 +791,28 @@ export const StudentGamePlayPage: React.FC = () => {
             syncGameState();
           } else if (ev.type === 'BATTLE_ATTACK' && roomRef.current?.game_mode !== 'serious_exam') {
             if (ev.target_id === participant.id) {
+              // 8-second incoming attack shield so classmates cannot spam-freeze any student's device
+              const now = Date.now();
+              if (now - lastHitReceivedAtRef.current < 8000) {
+                return;
+              }
+              lastHitReceivedAtRef.current = now;
+              const safeAmount = Math.min(150, Math.max(0, Number(ev.amount) || 0));
+              if (safeAmount <= 0) return;
+
               soundEngine.playAttackHitSound();
               setParticipant((prev) =>
                 prev
-                  ? { ...prev, current_score: Math.max(0, prev.current_score - ev.amount) }
+                  ? { ...prev, current_score: Math.max(0, prev.current_score - safeAmount) }
                   : prev
               );
               const attackLabel =
-                ev.action === 'steal' ? 'ดูดแย่งแต้มเกม' : 'ยิงลูกไฟโจมตี';
+                ev.action === 'steal' ? 'แย่งแต้มเกม' : 'ยิงลูกไฟใส่';
               setBattleToast(
-                `💥 ${ev.attacker_name} ${attackLabel}คุณ! (-${ev.amount} EXP เกม • คะแนนสอบจริงไม่ลด)`
+                `💥 ${ev.attacker_name} ${attackLabel}คุณ! (-${safeAmount} EXP เกม • คะแนนสอบจริงไม่ลด)`
               );
-              setTimeout(() => setBattleToast(null), 4000);
+              if (battleToastTimerRef.current) clearTimeout(battleToastTimerRef.current);
+              battleToastTimerRef.current = setTimeout(() => setBattleToast(null), 3000);
             }
           }
         },
@@ -820,20 +821,25 @@ export const StudentGamePlayPage: React.FC = () => {
 
     broadcastRef.current = sub.broadcast;
     return () => sub.unsubscribe();
-  }, [roomId, participant?.id, participant?.nickname, syncGameState, applyServerRoomUpdate]);
+  }, [roomId, participant?.id, participant?.nickname, syncGameState, applyServerRoomUpdate, handlePardonRestored]);
 
-  // Polling Fallback so Lobby -> Active transitions & Pardons work reliably within 2s even if Realtime is busy
+  // Lightweight Non-Overlapping Polling Fallback (prevents request pile-up when 40+ kids play)
   useEffect(() => {
     if (!roomId || !room || room.status === 'finished') return;
     const isCurrentlyLocked = Boolean(participant?.is_disqualified || localDisqualifiedReason);
-    const pollMs = room.status === 'lobby' || isCurrentlyLocked ? 2000 : 4500;
+    const pollMs = room.status === 'lobby' || isCurrentlyLocked ? 3000 : 8000;
+    let cancelled = false;
+    let pollBusy = false;
 
     const interval = setInterval(async () => {
+      if (pollBusy || cancelled) return;
+      pollBusy = true;
       try {
         const [latestRoom, parts] = await Promise.all([
           fetchGameRoomById(roomId),
-          fetchRoomParticipants(roomId),
+          fetchRoomParticipants(roomId, { reconcileAnswers: isCurrentlyLocked }),
         ]);
+        if (cancelled) return;
         setLeaderboard(parts);
         const curPart = participantRef.current;
         if (curPart) {
@@ -858,10 +864,15 @@ export const StudentGamePlayPage: React.FC = () => {
         }
       } catch {
         // Ignore transient network poll error
+      } finally {
+        pollBusy = false;
       }
     }, pollMs);
 
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [
     roomId,
     room?.status,
@@ -1013,14 +1024,6 @@ export const StudentGamePlayPage: React.FC = () => {
         if (reward.profile) setVaultProfile(reward.profile);
       }
 
-      await broadcastRef.current
-        ?.({
-          type: 'ANSWER_SUBMITTED',
-          participant_id: participant.id,
-          nickname: participant.nickname,
-        })
-        .catch(() => {});
-
       const [parts, pws] = await Promise.all([
         fetchRoomParticipants(room.id).catch(() => leaderboard),
         fetchParticipantPowers(participant.id).catch(() => powers),
@@ -1132,42 +1135,89 @@ export const StudentGamePlayPage: React.FC = () => {
     }
   };
 
-  // Activity Mode: Targeted Friend Attack
-  const handleTargetAttack = async (kind: 'fireball' | 'steal') => {
-    if (!room || !participant || isSeriousExam) return;
-    const target = attackablePeers.find((p) => p.id === selectedTargetId) || attackablePeers[0];
-    if (!target) {
-      setPowerNotice('ยังไม่มีเพื่อนคนอื่นในห้องให้เลือกโจมตี');
+  // Activity Mode: Balanced Battle Skill (Strictly 1 use per correctly-answered question — prevents spam & score inflation!)
+  const handleBattleSkill = async (kind: 'fireball' | 'steal' | 'boost') => {
+    if (!room || !participant || isSeriousExam || !questionPayload) return;
+
+    const currentQId = questionPayload.question.id;
+    const unlockedThisQ =
+      submittedForQuestionId === currentQId &&
+      Boolean(lastSubmitResult?.is_correct) &&
+      usedSkillQuestionId !== currentQId;
+
+    if (!unlockedThisQ) {
+      setPowerNotice('🔒 ใช้สกิลได้ข้อละ 1 ครั้ง เฉพาะเมื่อตอบคำถามข้อนี้ถูกเท่านั้น!');
       setTimeout(() => setPowerNotice(null), 2500);
       return;
     }
 
-    const amount = kind === 'fireball' ? 350 : 250;
+    const now = Date.now();
+    if (now - lastSkillUsedAtRef.current < 10000) {
+      const waitSec = Math.ceil((10000 - (now - lastSkillUsedAtRef.current)) / 1000);
+      setPowerNotice(`⏳ กรุณารอคูลดาวน์อีก ${waitSec} วินาที`);
+      setTimeout(() => setPowerNotice(null), 2000);
+      return;
+    }
+
+    if (kind === 'boost') {
+      const boostAmount = 150;
+      lastSkillUsedAtRef.current = now;
+      setUsedSkillQuestionId(currentQId);
+      window.sessionStorage.setItem(`kw_used_skill_${room.id}`, currentQId);
+      soundEngine.playPowerUpSound();
+      setParticipant((prev) =>
+        prev ? { ...prev, current_score: prev.current_score + boostAmount } : prev
+      );
+      setPowerNotice(`✨ บัฟเพิ่มแต้มเกมให้ตัวเอง +${boostAmount} EXP สำเร็จ! (ใช้สิทธิ์ข้อนี้แล้ว)`);
+      setTimeout(() => setPowerNotice(null), 3000);
+      return;
+    }
+
+    const target = attackablePeers.find((p) => p.id === selectedTargetId) || attackablePeers[0];
+    if (!target) {
+      setPowerNotice('ยังไม่มีเพื่อนคนอื่นในห้องให้เลือกใช้สกิล');
+      setTimeout(() => setPowerNotice(null), 2500);
+      return;
+    }
+
+    if (target.current_score <= 0) {
+      setPowerNotice(`เพื่อน (${target.nickname}) ยังไม่มีแต้มเกม — ลองเลือกเป้าหมายอื่นหรือกดบัฟตัวเองนะ!`);
+      setTimeout(() => setPowerNotice(null), 2800);
+      return;
+    }
+
+    const amount =
+      kind === 'fireball'
+        ? Math.min(150, target.current_score)
+        : Math.min(100, target.current_score);
+
+    // Lock skill for this question immediately before async broadcast so rapid multi-taps cannot slip through
+    lastSkillUsedAtRef.current = now;
+    setUsedSkillQuestionId(currentQId);
+    window.sessionStorage.setItem(`kw_used_skill_${room.id}`, currentQId);
+
+    setLeaderboard((prev) =>
+      prev.map((p) =>
+        p.id === target.id ? { ...p, current_score: Math.max(0, p.current_score - amount) } : p
+      )
+    );
+
     if (kind === 'fireball') {
       soundEngine.playAttackHitSound();
-      soundEngine.speakCharacterVoice(
-        `ย๊ากกก! ยิงลูกไฟใส่เพื่อนลดแต้มเกม!`,
-        participant.avatar_config.gender === 'female'
-      );
       setPowerNotice(
-        `🔥 ยิงลูกไฟใส่ ${target.nickname} ลดแต้มเกม -${amount} EXP สำเร็จ! (คะแนนสอบจริงไม่ลด)`
+        `🔥 ยิงลูกไฟใส่ ${target.nickname} ลดแต้มเกม -${amount} EXP สำเร็จ! (ใช้สิทธิ์ข้อนี้แล้ว)`
       );
     } else {
       soundEngine.playStealExpSound();
-      soundEngine.speakCharacterVoice(
-        `ดูดแย่งแต้มเกมจากเพื่อนสองร้อยห้าสิบแต้ม!`,
-        participant.avatar_config.gender === 'female'
-      );
       setParticipant((prev) =>
         prev ? { ...prev, current_score: prev.current_score + amount } : prev
       );
       setPowerNotice(
-        `🧲 แย่งแต้มเกมจาก ${target.nickname} +${amount} EXP สำเร็จ! (คะแนนสอบจริงไม่ลด)`
+        `🧲 แย่งแต้มเกมจาก ${target.nickname} +${amount} EXP สำเร็จ! (ใช้สิทธิ์ข้อนี้แล้ว)`
       );
     }
-    setTimeout(() => setPowerNotice(null), 3500);
+    setTimeout(() => setPowerNotice(null), 3000);
 
-    // Broadcast live attack to the targeted classmate!
     await broadcastRef.current
       ?.({
         type: 'BATTLE_ATTACK',
@@ -1869,105 +1919,126 @@ export const StudentGamePlayPage: React.FC = () => {
         </div>
       )}
 
-      {/* ACTIVITY MODE ONLY: Targetable PvP Battle & RPG Powers Bar (Hidden completely in Serious Exam) */}
-      {!isSeriousExam && room.status === 'question_active' && (
-        <div className="card-game p-3 sm:p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] sm:text-xs font-extrabold uppercase text-slate-700 flex items-center gap-1">
-              <Crosshair className="w-4 h-4 text-kw-red shrink-0" /> เลือกเพื่อนเพื่อโจมตีแต้มเกม & พลัง RPG (ไม่กระทบคะแนนสอบจริง!)
-            </span>
-          </div>
+      {/* ACTIVITY MODE ONLY: Balanced PvP Battle & RPG Powers Bar (1 skill per correct answer — zero spam!) */}
+      {!isSeriousExam && room.status === 'question_active' && questionPayload && (() => {
+        const currentQId = questionPayload.question.id;
+        const alreadyUsedThisQ = usedSkillQuestionId === currentQId;
+        const canUseBattleSkill =
+          Boolean(hasSubmittedThisQ) &&
+          Boolean(lastSubmitResult?.is_correct) &&
+          !alreadyUsedThisQ;
 
-          {/* Target Friend Picker */}
-          {attackablePeers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="text-xs font-extrabold text-slate-700 shrink-0">
-                🎯 เป้าหมาย:
-              </label>
-              <select
-                value={selectedTargetId}
-                onChange={(e) => setSelectedTargetId(e.target.value)}
-                className="flex-1 min-w-[180px] rounded-xl border-2 border-slate-900 px-3 py-1.5 text-xs font-bold bg-white"
+        return (
+          <div className="card-game p-3 sm:p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] sm:text-xs font-extrabold uppercase text-slate-700 flex items-center gap-1">
+                <Crosshair className="w-4 h-4 text-kw-red shrink-0" /> สกิลโบนัสกิจกรรม (ตอบถูกได้สิทธิ์ใช้ข้อละ 1 ครั้ง • ไม่กระทบคะแนนสอบจริง)
+              </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full border border-slate-900 text-[11px] font-extrabold ${
+                  canUseBattleSkill
+                    ? 'bg-emerald-200 text-emerald-950'
+                    : alreadyUsedThisQ
+                      ? 'bg-slate-200 text-slate-700'
+                      : hasSubmittedThisQ
+                        ? 'bg-red-100 text-red-900'
+                        : 'bg-amber-100 text-slate-800'
+                }`}
               >
-                {attackablePeers.map((peer) => (
-                  <option key={peer.id} value={peer.id}>
-                    {peer.nickname} ({peer.current_score.toLocaleString()} EXP)
-                  </option>
-                ))}
-              </select>
+                {canUseBattleSkill
+                  ? '✨ ปลดล็อกแล้ว! เลือกใช้ได้ 1 ครั้ง'
+                  : alreadyUsedThisQ
+                    ? '✅ ใช้สกิลข้อนี้แล้ว'
+                    : hasSubmittedThisQ
+                      ? '❌ ตอบผิด อดใช้สกิลข้อนี้'
+                      : '🔒 ตอบข้อนี้ให้ถูกก่อนเพื่อปลดล็อก'}
+              </span>
             </div>
-          )}
 
-          <div className="flex overflow-x-auto no-scrollbar gap-2 pb-1 sm:flex-wrap sm:pb-0">
-            <button
-              type="button"
-              onClick={() => handleTargetAttack('fireball')}
-              className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-red text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm"
-            >
-              <Flame className="w-3.5 h-3.5 fill-kw-yellow" />
-              <span>ยิงลูกไฟใส่เพื่อนที่เลือก (-350 EXP)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleTargetAttack('steal')}
-              className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-orange text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>แย่งแต้มเพื่อนที่เลือก (+250 EXP)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                soundEngine.playPowerUpSound();
-                soundEngine.speakCharacterVoice(
-                  'เพิ่มพลังแต้มเกมให้ตัวเองสี่ร้อยแต้ม!',
-                  participant.avatar_config.gender === 'female'
-                );
-                setParticipant((prev) =>
-                  prev ? { ...prev, current_score: prev.current_score + 400 } : prev
-                );
-                setPowerNotice('✨ บัฟเพิ่มแต้มเกมให้ตัวเอง +400 EXP สำเร็จ!');
-                setTimeout(() => setPowerNotice(null), 3500);
-              }}
-              className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-green text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm"
-            >
-              <Star className="w-3.5 h-3.5 fill-kw-yellow" />
-              <span>บัฟเพิ่มแต้มตัวเอง (+400 EXP)</span>
-            </button>
-
-            {availablePowers.map((pw) => {
-              const Icon = POWER_ICON_MAP[pw.power_type] || Zap;
-              return (
-                <button
-                  key={pw.id}
-                  type="button"
-                  disabled={Boolean(hasSubmittedThisQ)}
-                  onClick={() => handleActivatePower(pw)}
-                  className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-amber-100 hover:bg-kw-yellow border-2 border-slate-900 font-bold text-xs flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+            {/* Target Friend Picker */}
+            {attackablePeers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-xs font-extrabold text-slate-700 shrink-0">
+                  🎯 เป้าหมาย:
+                </label>
+                <select
+                  value={selectedTargetId}
+                  disabled={!canUseBattleSkill}
+                  onChange={(e) => setSelectedTargetId(e.target.value)}
+                  className="flex-1 min-w-[180px] rounded-xl border-2 border-slate-900 px-3 py-1.5 text-xs font-bold bg-white disabled:opacity-60"
                 >
-                  <Icon className="w-4 h-4 text-kw-red" />
-                  <span>{pw.powers?.name || pw.power_type}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <AnimatePresence>
-            {powerNotice && (
-              <motion.div
-                initial={{ opacity: 0, y: -6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="p-2 rounded-xl bg-emerald-100 border-2 border-emerald-600 text-emerald-900 text-xs font-bold"
-              >
-                {powerNotice}
-              </motion.div>
+                  {attackablePeers.map((peer) => (
+                    <option key={peer.id} value={peer.id}>
+                      {peer.nickname} ({peer.current_score.toLocaleString()} EXP)
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
-          </AnimatePresence>
-        </div>
-      )}
+
+            <div className="flex overflow-x-auto no-scrollbar gap-2 pb-1 sm:flex-wrap sm:pb-0">
+              <button
+                type="button"
+                disabled={!canUseBattleSkill}
+                onClick={() => handleBattleSkill('fireball')}
+                className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-red text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Flame className="w-3.5 h-3.5 fill-kw-yellow" />
+                <span>ยิงลูกไฟใส่เพื่อน (-150 EXP)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canUseBattleSkill}
+                onClick={() => handleBattleSkill('steal')}
+                className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-orange text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>แย่งแต้มเพื่อน (+100 EXP)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canUseBattleSkill}
+                onClick={() => handleBattleSkill('boost')}
+                className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-kw-green text-white border-2 border-slate-900 font-bold text-xs flex items-center gap-1 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Star className="w-3.5 h-3.5 fill-kw-yellow" />
+                <span>บัฟแต้มตัวเอง (+150 EXP)</span>
+              </button>
+
+              {availablePowers.map((pw) => {
+                const Icon = POWER_ICON_MAP[pw.power_type] || Zap;
+                return (
+                  <button
+                    key={pw.id}
+                    type="button"
+                    disabled={Boolean(hasSubmittedThisQ)}
+                    onClick={() => handleActivatePower(pw)}
+                    className="shrink-0 whitespace-nowrap px-3 py-2 rounded-xl bg-amber-100 hover:bg-kw-yellow border-2 border-slate-900 font-bold text-xs flex items-center gap-1.5 shadow-sm disabled:opacity-50"
+                  >
+                    <Icon className="w-4 h-4 text-kw-red" />
+                    <span>{pw.powers?.name || pw.power_type}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <AnimatePresence>
+              {powerNotice && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="p-2 rounded-xl bg-emerald-100 border-2 border-emerald-600 text-emerald-900 text-xs font-bold"
+                >
+                  {powerNotice}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        );
+      })()}
 
       {/* STATE 3: FINISHED OR LEADERBOARD */}
       {(room.status === 'leaderboard' || room.status === 'finished') && (
