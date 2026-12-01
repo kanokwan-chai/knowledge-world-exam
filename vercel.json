@@ -1,4 +1,17 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/keep-alive.ts": {
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "supabase-keep-alive": {
+      "schedule": "0 8 * * *",
+      "timezone": "Asia/Bangkok",
+      "function": "api/keep-alive"
+    }
+  },
   "headers": [
     {
       "source": "/(.*)",
@@ -13,7 +26,7 @@
   ],
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]
