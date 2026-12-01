@@ -5,6 +5,8 @@ dist
 .vercel
 .netlify
 *.log
+supabase/backup_data.json
+supabase/ALL_IN_ONE_MIGRATE_TO_NEW_SUPABASE.sql
 
 .vercel
 .env*
